@@ -1,0 +1,103 @@
+#!/bin/bash
+# 운영 배포 게이트. hihing-deploy 계정의 authorized_keys `command=` 로만 실행된다.
+#
+# 스테이징 dp-* 가 보낼 수 있는 요청은 아래뿐이다. 그 밖의 명령, 셸, 다운로드는 거부한다.
+#   rsync 업로드  → release/<svc>/<id>/, deps/<svc>/<id>/ (deps-seed 후), pkg/subscription-ui/,
+#                   badge/application-status-badges/
+#   ping | lock-sha <svc> | public-env <svc> | install <svc> <id> | restart <svc> | status <svc>
+#   deps-seed <svc> <id> | deps-install <svc> <id> | deps-rollback <svc>
+#   install-pkg subscription-ui | install-badge | nginx-test | nginx-reload | chatbot-attach
+#
+# 업로드는 /srv/hihing-deploy/incoming 아래에만 쓰기 전용(rrsync -wo)으로 받는다.
+# 실제 docker 작업은 sudo 로 hihing-deploy-root 를 부르고, 거기서 인자를 다시 검증한다.
+set -euo pipefail
+umask 027
+
+CMD="${SSH_ORIGINAL_COMMAND:-}"
+INCOMING=/srv/hihing-deploy/incoming
+SVC_RE='^(platform|i-bff|o-bff|chatbot|tv-frontend|on-web|on-admin|i-admin)$'
+ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$'
+
+log() { logger -t hihing-deploy -- "from=${SSH_CLIENT%% *} $*"; }
+deny() {
+  log "DENY ($1): ${CMD}"
+  echo "hihing-deploy-gate: 허용되지 않은 요청입니다 ($1)." >&2
+  exit 126
+}
+
+[ -n "${CMD}" ] || deny "대화형 셸"
+case "${CMD}" in
+  *$'\n'*|*';'*|*'&'*|*'|'*|*'`'*|*'$'*|*'<'*|*'>'*) deny "특수문자" ;;
+esac
+
+# --- rsync 업로드 -------------------------------------------------------------
+if [[ "${CMD}" == "rsync --server "* ]]; then
+  [[ "${CMD}" == *" --sender "* ]] && deny "다운로드"
+  dest="${CMD##* }"
+  dest="${dest%/}"
+  case "${dest}" in
+    release/*)
+      [[ "${dest}" =~ ^release/([^/]+)/([^/]+)$ ]] || deny "업로드 경로"
+      up_svc="${BASH_REMATCH[1]}"
+      up_id="${BASH_REMATCH[2]}"
+      [[ "${up_svc}" =~ ${SVC_RE} ]] || deny "업로드 서비스"
+      [[ "${up_id}" =~ ${ID_RE} ]] || deny "업로드 id"
+      mkdir -p "${INCOMING}/release/${up_svc}"
+      ;;
+    deps/*)
+      [[ "${dest}" =~ ^deps/([^/]+)/([^/]+)$ ]] || deny "업로드 경로"
+      up_svc="${BASH_REMATCH[1]}"
+      up_id="${BASH_REMATCH[2]}"
+      [[ "${up_svc}" =~ ${SVC_RE} ]] || deny "업로드 서비스"
+      [[ "${up_id}" =~ ${ID_RE} ]] || deny "업로드 id"
+      # deps-seed 가 먼저 만든 디렉터리에만 올릴 수 있다.
+      [ -d "${INCOMING}/deps/${up_svc}/${up_id}" ] || deny "deps-seed 먼저"
+      ;;
+    pkg/subscription-ui) mkdir -p "${INCOMING}/pkg" ;;
+    badge/application-status-badges) mkdir -p "${INCOMING}/badge" ;;
+    *) deny "업로드 경로" ;;
+  esac
+  log "upload ${dest}"
+  exec /usr/bin/rrsync -wo "${INCOMING}"
+fi
+
+# --- 동사 ----------------------------------------------------------------------
+read -r -a args <<<"${CMD}"
+verb="${args[0]}"
+for a in "${args[@]:1}"; do
+  [[ "${a}" =~ ^[A-Za-z0-9._-]+$ ]] || deny "인자"
+done
+
+case "${verb}" in
+  ping)
+    echo "ok $(hostname) hihing-deploy-gate"
+    ;;
+  lock-sha|public-env|restart|status)
+    [ "${#args[@]}" -eq 2 ] && [[ "${args[1]}" =~ ${SVC_RE} ]] || deny "${verb} 인자"
+    log "${CMD}"
+    exec sudo -n /usr/local/sbin/hihing-deploy-root "${args[@]}"
+    ;;
+  deps-rollback)
+    [ "${#args[@]}" -eq 2 ] && [[ "${args[1]}" =~ ${SVC_RE} ]] || deny "${verb} 인자"
+    log "${CMD}"
+    exec sudo -n /usr/local/sbin/hihing-deploy-root "${args[@]}"
+    ;;
+  install|deps-seed|deps-install)
+    [ "${#args[@]}" -eq 3 ] && [[ "${args[1]}" =~ ${SVC_RE} && "${args[2]}" =~ ${ID_RE} ]] || deny "${verb} 인자"
+    log "${CMD}"
+    exec sudo -n /usr/local/sbin/hihing-deploy-root "${args[@]}"
+    ;;
+  install-pkg)
+    [ "${#args[@]}" -eq 2 ] && [ "${args[1]}" = subscription-ui ] || deny "install-pkg 인자"
+    log "${CMD}"
+    exec sudo -n /usr/local/sbin/hihing-deploy-root "${args[@]}"
+    ;;
+  install-badge|nginx-test|nginx-reload|chatbot-attach)
+    [ "${#args[@]}" -eq 1 ] || deny "${verb} 인자"
+    log "${CMD}"
+    exec sudo -n /usr/local/sbin/hihing-deploy-root "${verb}"
+    ;;
+  *)
+    deny "알 수 없는 동사 ${verb}"
+    ;;
+esac

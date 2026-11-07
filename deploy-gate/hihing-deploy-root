@@ -1,0 +1,278 @@
+#!/bin/bash
+# hihing-deploy-gate 가 sudo 로 부르는 루트 헬퍼. root 소유 0700.
+# 인자를 다시 검증하고, 고정된 경로에서만 동작한다.
+# docker 작업은 기존 dp-* 와 같은 결과가 나오도록 hsmaster 권한(runuser)으로 실행한다.
+set -euo pipefail
+umask 022
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+NEW=/home/hihing/NEW
+INCOMING=/srv/hihing-deploy/incoming
+RUN_AS=hsmaster
+PKG_DIR="${NEW}/hihing-i-services/packages/subscription-ui"
+
+declare -A APP=(
+  [platform]=hihing-platform-api
+  [i-bff]=hihing-i-services/bff
+  [o-bff]=hihing-o-services/bff
+  [chatbot]=hihing-o-services/hihing-chatbot
+  [tv-frontend]=hihing-i-services/tv_frontend
+  [on-web]=hihing-o-services/square-web
+  [on-admin]=hihing-o-services/square-admin
+  [i-admin]=hihing-i-services/hihing-i-admin
+)
+declare -A KIND=(
+  [platform]=nest [i-bff]=nest [o-bff]=nest [chatbot]=nest
+  [tv-frontend]=next [on-web]=next [on-admin]=vite [i-admin]=vite
+)
+declare -A TARGET=(
+  [platform]=platform [i-bff]=i-bff [o-bff]=o-bff [chatbot]=hihing-chatbot
+  [tv-frontend]=tv_frontend [on-web]=square-web [on-admin]=square-admin [i-admin]=hihing-i-admin
+)
+declare -A CONTAINERS=(
+  [platform]="hihing-platform-api-1 hihing-platform-api-2 hihing-platform-api-3 hihing-platform-api-4"
+  [i-bff]="hihing-i-bff-1 hihing-i-bff-2"
+  [o-bff]="hihing-o-bff-1 hihing-o-bff-2"
+  [chatbot]="hihing-chatbot-1 hihing-chatbot-2"
+  [tv-frontend]="tv_frontend-1 tv_frontend-2"
+  [on-web]="square-web-1 square-web-2"
+  [on-admin]="square-admin-1 square-admin-2"
+  [i-admin]="hihing-i-admin-1 hihing-i-admin-2"
+)
+declare -A HEALTH_PORT=( [platform]=3000 [i-bff]=3100 [o-bff]=3200 [chatbot]=3300 )
+# FE 빌드에 필요한 비공개 키 (Next rewrites·server actions 는 빌드 시점에 고정된다).
+declare -A BUILD_ENV_KEYS=(
+  [tv-frontend]="NODE_ENV PORT TV_API_INTERNAL_ORIGIN NEXT_SERVER_ACTIONS_ENCRYPTION_KEY"
+  [on-web]="NODE_ENV HIHING_DEPLOY_PROFILE SQUARE_BFF_INTERNAL_URL SQUARE_BFF_PROXY_TARGET"
+  [on-admin]="NODE_ENV HIHING_DEPLOY_PROFILE"
+  [i-admin]="HIHING_DEPLOY_PROFILE"
+)
+
+log() { logger -t hihing-deploy -- "root $*"; }
+die() { log "ERR $*"; echo "hihing-deploy-root: $*" >&2; exit 1; }
+as_user() { runuser -u "${RUN_AS}" -- "$@"; }
+need_svc() { [ -n "${1:-}" ] && [ -n "${APP[$1]:-}" ] || die "알 수 없는 서비스: ${1:-}"; }
+need_id() { [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$ ]] || die "잘못된 릴리스 id"; }
+no_symlinks() {
+  # 업로드물에 앱 밖을 가리키는 심링크가 있으면 거부한다.
+  local bad
+  bad="$(find "$1" -type l -lname '/*' -print -quit 2>/dev/null || true)"
+  [ -z "${bad}" ] || die "절대경로 심링크가 포함되어 있습니다: ${bad#"$1"/}"
+}
+
+verb="${1:-}"
+shift || true
+
+case "${verb}" in
+  lock-sha)
+    need_svc "${1:-}"
+    sha256sum "${NEW}/${APP[$1]}/package-lock.json" | awk '{print $1}'
+    ;;
+
+  public-env)
+    # FE 빌드 입력 env. 공개 변수(NEXT_PUBLIC_*, VITE_*)와 서비스별로 지정한 빌드용 키만 내보낸다.
+    # 운영 env 에 새 키가 생겨도 여기 목록에 넣기 전에는 나가지 않는다.
+    need_svc "${1:-}"
+    [ "${KIND[$1]}" != nest ] || die "nest 서비스에는 public-env 가 없습니다."
+    keys="${BUILD_ENV_KEYS[$1]:-}"
+    pattern='^(NEXT_PUBLIC_|VITE_)[A-Z0-9_]*='
+    [ -n "${keys}" ] && pattern="${pattern}|^(${keys// /|})="
+    grep -E "${pattern}" "${NEW}/${APP[$1]}/.env.production" || true
+    ;;
+
+  install)
+    need_svc "${1:-}"; need_id "${2:-}"
+    svc="$1"; id="$2"; kind="${KIND[$svc]}"
+    src="${INCOMING}/release/${svc}/${id}"
+    app="${NEW}/${APP[$svc]}"
+    inc_rel=".${kind}-incoming"
+    script="${NEW}/bin/${kind}-release.sh"
+    [ -d "${src}" ] || die "업로드된 산출물이 없습니다: ${svc}/${id}"
+    [ -f "${script}" ] || die "릴리스 스크립트가 없습니다: ${script}"
+    no_symlinks "${src}"
+    rm -rf "${app:?}/${inc_rel}"
+    install -d -o "${RUN_AS}" -g "${RUN_AS}" "${app}/${inc_rel}"
+    cp -a "${src}" "${app}/${inc_rel}/${id}"
+    chown -R "${RUN_AS}:${RUN_AS}" "${app}/${inc_rel}"
+    log "install ${svc} ${id}"
+    as_user docker run --rm \
+      -v "${app}:/usr/src/app" \
+      -v "${script}:/opt/hihing/${kind}-release.sh:ro" \
+      -w /usr/src/app \
+      node22-ffmpeg sh "/opt/hihing/${kind}-release.sh" install-from "${inc_rel}/${id}"
+    rm -rf "${app:?}/${inc_rel}" "${src:?}"
+    ;;
+
+  restart)
+    need_svc "${1:-}"
+    log "restart ${1}"
+    cd "${NEW}"
+    as_user env HOME="/home/${RUN_AS}" HIHING_RELEASE_SKIP_BUILD=1 HIHING_FE_SKIP_BUILD=1 LOG_LEVEL=log,debug \
+      /usr/local/bin/docker-compose-restart "${TARGET[$1]}"
+    ;;
+
+  status)
+    need_svc "${1:-}"
+    # shellcheck disable=SC2086
+    docker inspect --format '{{.Name}} {{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' ${CONTAINERS[$1]}
+    port="${HEALTH_PORT[$1]:-}"
+    if [ -n "${port}" ]; then
+      for c in ${CONTAINERS[$1]}; do
+        docker exec "${c}" curl -fsS -o /dev/null --max-time 5 -w "${c} /health %{http_code}\n" "http://localhost:${port}/health"
+      done
+    fi
+    ;;
+
+  install-pkg)
+    [ "${1:-}" = subscription-ui ] || die "알 수 없는 패키지"
+    src="${INCOMING}/pkg/subscription-ui"
+    [ -d "${src}" ] || die "업로드된 패키지가 없습니다."
+    no_symlinks "${src}"
+    install -d -o "${RUN_AS}" -g "${RUN_AS}" "${PKG_DIR}" "${NEW}/${APP[on-web]}/vendor/subscription-ui"
+    rsync -a --delete "${src}/" "${PKG_DIR}/"
+    chown -R "${RUN_AS}:${RUN_AS}" "${PKG_DIR}"
+    rm -rf "${src:?}"
+    log "install-pkg subscription-ui"
+    ;;
+
+  install-badge)
+    src="${INCOMING}/badge/application-status-badges"
+    app="${NEW}/${APP[o-bff]}"
+    [ -d "${src}" ] || die "업로드된 배지 패키지가 없습니다."
+    no_symlinks "${src}"
+    log "install-badge"
+    as_user docker run --rm \
+      -v "${app}:/usr/src/app" \
+      -v "${src}:/opt/badge:ro" \
+      -w /usr/src/app \
+      node22-ffmpeg sh -c 'rm -rf node_modules/@hihing/application-status-badges && mkdir -p node_modules/@hihing && cp -a /opt/badge/. node_modules/@hihing/application-status-badges && test -f node_modules/@hihing/application-status-badges/dist/index.js'
+    rm -rf "${src:?}"
+    ;;
+
+  deps-seed)
+    # 업로드 전에 현재 운영 node_modules 를 incoming 에 복사해 둔다.
+    # 그러면 rsync 가 바뀐 파일만 보낸다 (전체 700MB+ 를 매번 보내지 않도록).
+    need_svc "${1:-}"; need_id "${2:-}"
+    svc="$1"; id="$2"
+    app="${NEW}/${APP[$svc]}"
+    dst="${INCOMING}/deps/${svc}/${id}"
+    install -d -o hihing-deploy -g hihing-deploy -m 0750 "${INCOMING}/deps" "${INCOMING}/deps/${svc}"
+    # 중단된 이전 업로드는 지운다 (각각 수백 MB).
+    find "${INCOMING}/deps/${svc}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    install -d -o hihing-deploy -g hihing-deploy -m 0750 "${dst}"
+    if [ -d "${app}/node_modules" ]; then
+      cp -a "${app}/node_modules" "${dst}/node_modules"
+    fi
+    chown -hR hihing-deploy:hihing-deploy "${dst}"
+    log "deps-seed ${svc} ${id}"
+    ;;
+
+  deps-install)
+    # 업로드된 node_modules 로 운영 node_modules 를 교체한다. npm 은 실행하지 않는다.
+    # 직전 것은 .node_modules.prev 로 남겨 deps-rollback 으로 되돌릴 수 있다.
+    # 실행 중인 컨테이너는 이미 읽어 둔 모듈로 돌다가, 이어지는 restart 에서 새 모듈을 탄다.
+    need_svc "${1:-}"; need_id "${2:-}"
+    svc="$1"; id="$2"
+    app="${NEW}/${APP[$svc]}"
+    repo_root="${NEW}/${APP[$svc]%%/*}"
+    src="${INCOMING}/deps/${svc}/${id}"
+    [ -d "${src}/node_modules" ] || die "업로드된 node_modules 가 없습니다: ${svc}/${id}"
+    [ -f "${src}/package.json" ] && [ -f "${src}/package-lock.json" ] || die "package.json / package-lock.json 이 없습니다."
+    [ -f "${src}/node_modules/.package-lock.json" ] || die "npm ci 결과물이 아닙니다 (.package-lock.json 없음)."
+    # 특수 파일·setuid 거부
+    bad="$(find "${src}" \( -type b -o -type c -o -type p -o -type s -o -perm -4000 -o -perm -2000 \) -print -quit)"
+    [ -z "${bad}" ] || die "허용되지 않은 파일: ${bad#"${src}"/}"
+    # 심링크는 상대경로이고, 운영 위치에 놓았을 때 저장소 안을 가리켜야 한다.
+    while IFS= read -r -d '' l; do
+      t="$(readlink "${l}")"
+      rel="${l#"${src}"/}"
+      [[ "${t}" != /* ]] || die "절대경로 심링크: ${rel}"
+      resolved="$(realpath -m "${app}/$(dirname "${rel}")/${t}")"
+      [[ "${resolved}" == "${repo_root}"/* ]] || die "저장소 밖을 가리키는 심링크: ${rel} -> ${t}"
+    done < <(find "${src}" -type l -print0)
+
+    owner="$(stat -c '%u:%g' "${app}/node_modules" 2>/dev/null || stat -c '%u:%g' "${app}")"
+    file_owner="$(stat -c '%u:%g' "${app}/package.json")"
+    new="${app}/.node_modules.new"
+    prev="${app}/.node_modules.prev"
+    rm -rf "${new:?}"
+    mv "${src}/node_modules" "${new}"
+    chown -hR "${owner}" "${new}"
+    old_sha="$(sha256sum "${app}/package-lock.json" | awk '{print $1}')"
+    new_sha="$(sha256sum "${src}/package-lock.json" | awk '{print $1}')"
+    rm -rf "${prev:?}"
+    # 두 rename 사이에만 node_modules 가 비는 순간이 있다 (같은 파일시스템이라 즉시 끝난다).
+    if [ -d "${app}/node_modules" ]; then
+      mv "${app}/node_modules" "${prev}" && mv "${new}" "${app}/node_modules"
+      cp -p "${app}/package.json" "${prev}/.hihing-prev-package.json"
+      cp -p "${app}/package-lock.json" "${prev}/.hihing-prev-package-lock.json"
+    else
+      mv "${new}" "${app}/node_modules"
+    fi
+    install -o "${file_owner%:*}" -g "${file_owner#*:}" -m 0664 "${src}/package.json" "${app}/package.json"
+    install -o "${file_owner%:*}" -g "${file_owner#*:}" -m 0664 "${src}/package-lock.json" "${app}/package-lock.json"
+    rm -rf "${src:?}"
+    log "deps-install ${svc} ${id} lock ${old_sha:0:12} -> ${new_sha:0:12}"
+    echo "deps-install ${svc}: lock ${old_sha:0:12} -> ${new_sha:0:12}"
+    if [ -f "${app}/node_modules/next/package.json" ]; then
+      echo "next $(grep -m1 -oE '"version": *"[^"]+"' "${app}/node_modules/next/package.json" | grep -oE '[0-9][^"]*')"
+    fi
+    ;;
+
+  deps-rollback)
+    need_svc "${1:-}"
+    svc="$1"
+    app="${NEW}/${APP[$svc]}"
+    prev="${app}/.node_modules.prev"
+    [ -d "${prev}" ] || die "되돌릴 node_modules 가 없습니다."
+    rm -rf "${app}/.node_modules.bad"
+    mv "${app}/node_modules" "${app}/.node_modules.bad"
+    mv "${prev}" "${app}/node_modules"
+    for f in package.json package-lock.json; do
+      if [ -f "${app}/node_modules/.hihing-prev-${f}" ]; then
+        cp -p "${app}/node_modules/.hihing-prev-${f}" "${app}/${f}"
+        rm -f "${app}/node_modules/.hihing-prev-${f}"
+      fi
+    done
+    rm -rf "${app}/.node_modules.bad"
+    log "deps-rollback ${svc}"
+    echo "deps-rollback ${svc}: 이전 node_modules 로 되돌렸습니다. restart ${svc} 로 반영하세요."
+    ;;
+
+  nginx-test)
+    docker exec hihing-nginx-1 nginx -t
+    ;;
+
+  nginx-reload)
+    docker exec hihing-nginx-1 nginx -t
+    docker exec hihing-nginx-1 nginx -s reload
+    log "nginx-reload"
+    ;;
+
+  chatbot-attach)
+    # dp-chatbot 의 `bash -s` 블록을 고정 스크립트로 옮긴 것.
+    log "chatbot-attach"
+    docker rm -f hihing-chatbot >/dev/null 2>&1 || true
+    for net in new_hihing_network hihing_hihing_network; do
+      docker network disconnect "${net}" hihing-nginx-1
+      docker network connect \
+        --alias nginx --alias hihing-nginx-1 --alias hihing-platform-api \
+        --alias hihing-i-bff --alias hihing-o-bff --alias hihing-chatbot \
+        "${net}" hihing-nginx-1
+    done
+    docker exec hihing-nginx-1 nginx -s reload
+    ok=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if docker exec hihing-platform-api-1 curl -fsS -o /dev/null --max-time 5 http://hihing-chatbot:3300/health; then
+        ok=1; break
+      fi
+      sleep 2
+    done
+    [ "${ok}" = 1 ] || die "platform -> chatbot health 실패"
+    docker exec hihing-platform-api-1 curl -fsS -o /dev/null -w "platform -> chatbot %{http_code}\n" --max-time 5 http://hihing-chatbot:3300/health
+    ;;
+
+  *)
+    die "알 수 없는 동사: ${verb}"
+    ;;
+esac
