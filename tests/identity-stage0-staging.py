@@ -30,7 +30,8 @@ launch = g['launch']
 services = g['ROLES']
 tests = Path(__file__).resolve().parent
 platform = home / 'hihing-platform-api'
-direct_test = sys.argv[1:] == ['--phase3']
+all_test = sys.argv[1:] == ['--all']
+direct_test = all_test or sys.argv[1:] == ['--phase3']
 relay_test = direct_test or sys.argv[1:] == ['--phase2']
 check(relay_test or not sys.argv[1:], 'invalid fixture arguments')
 
@@ -95,8 +96,13 @@ def exercise_relay(meta, pin):
     fixture.mkdir()
     script = (platform / 'services/hihing-user-identity/test/rehearse.cjs').read_text()
     check(script.count(",isAdult:'Y'") == 2, 'optional field fixture')
+    if all_test:
+        check(script.count("const phone = '01000000000';") == 1 and script.count('pause,counts,person,phone\n') == 1,
+              'multiple synthetic identities')
+        script = script.replace("const phone = '01000000000';", "let phone = '01000000000';").replace(
+            'pause,counts,person,phone\n', 'pause,counts,person,phone,logs,selectPhone:n=>{phone=n;person.phoneNumber=n;}\n')
     (fixture / 'rehearse.cjs').write_text(script.replace(",isAdult:'Y'",''))
-    (fixture / 'parallel.cjs').write_bytes((tests / 'identity-stage1.cjs').read_bytes())
+    (fixture / 'parallel.cjs').write_bytes((tests / ('identity-all.cjs' if all_test else 'identity-stage1.cjs')).read_bytes())
     (root / 'pilot-secret').write_text(cfg['bridge_secret'])
     (root / 'pilot-secret').chmod(0o600)
     (root / 'stage2.once').write_text(pin)
@@ -124,15 +130,51 @@ def exercise_relay(meta, pin):
                     '-v',volume+':/synthetic:ro','-v',str(platform / '.nest-releases' / release)+':/platform/release:ro',
                     '-v',str(platform / 'node_modules')+':/platform/node_modules:ro','--entrypoint','sh',images['bridge'],
                     '-ec','mkdir /tmp/check; cp /synthetic/synthetic.* /tmp/check/; exec node /checks/rehearse.cjs /platform/release /app /tmp/check parallel')
-    for target in (('3','2') if direct_test else ('2','1')):
+    steps = ('3','all','pilot','again','market') if all_test else ('3','2') if direct_test else ('2','1')
+    def runner_ok(ok, label):
+        if not ok:
+            # Emit source locations only, never include assertion values or payloads.
+            logs = docker('logs',runner,stderr=g['sp'].STDOUT)
+            print('Fixture stopped', re.findall(r'(?:parallel|rehearse)\.cjs:\d+:\d+',logs)[-6:],flush=True)
+            raise SystemExit('STOP ' + label)
+    for target in steps:
         for _ in range(120):
             if 'READY stage ' + target in docker('logs',runner):
                 break
-            check(inspect('container',runner)['State']['Running'], 'fixture exited before phase '+target)
+            runner_ok(inspect('container',runner)['State']['Running'], 'fixture exited before phase '+target)
             time.sleep(.25)
         else:
             raise SystemExit('STOP fixture timeout')
-        if direct_test:
+        if all_test and target != '3':
+            if target in ('all','again'):
+                ticket = root / 'all.once'
+                ticket.write_text(pin)
+                plan = dict(meta,scope='all')
+                if target == 'all':
+                    previous = g['platforms']
+                    def fail_after_switch(*_):
+                        if route.read_text().strip() == 'java-all':
+                            raise RuntimeError('injected activation failure')
+                    g['platforms'] = fail_after_switch
+                    try:
+                        g['all_members'](cfg,meta,plan,pin)
+                        raise AssertionError('expected activation failure')
+                    except RuntimeError as exc:
+                        check(str(exc) == 'injected activation failure' and route.read_text() == 'java\n'
+                              and not ticket.exists(), 'automatic restore')
+                    finally:
+                        g['platforms'] = previous
+                    print('PASS injected all-member activation failure restored pilot and consumed permission', flush=True)
+                    ticket.write_text(pin)
+                g['all_members'](cfg,meta,plan,pin)
+            elif target == 'pilot':
+                g['restore_pilot']()
+            else:
+                g['rollback_market']()
+            expected = {'pilot':'java','market':'market'}.get(target,'java-all')
+            check(route.read_text().strip() == expected and not (root / 'all.once').exists(), 'scope transition')
+            print('PASS effective scope',target,expected, flush=True)
+        elif direct_test:
             if target == '3':
                 g['stage_three'](cfg,meta,meta,pin)
             else:
@@ -142,20 +184,23 @@ def exercise_relay(meta, pin):
             g['stage_two'](cfg,meta,pin)
         else:
             g['restore_one']()
-        check(g['phase']() == ('2' if direct_test else target), 'phase transition')
+        check(g['phase']() == ('0' if target == 'market' else '2' if direct_test else target), 'phase transition')
         for i in ('1','2'):
             n = g['ROLES']['bridge'] + '-' + i
             g['verify_phase'](n,g['healthy'](n))
         docker('exec',runner,'touch','/tmp/stage-'+target)
-    check(docker('wait',runner) == '0' and 'PASS existing and pending' in docker('logs',runner), 'transaction counts')
+    runner_ok(docker('wait',runner) == '0' and 'PASS existing and pending' in docker('logs',runner), 'transaction counts')
     logs = '\n'.join(docker('logs', g['ROLES']['bridge']+'-'+i, stderr=g['sp'].STDOUT) for i in ('1','2'))
-    check(not re.search('01000000000|fixture-ci|fixture-di|합성데이터|19990101|unavailable|mismatch',logs), 'privacy or outage')
+    check(not re.search('010[0-9]{8}|fixture-ci|fixture-di|합성데이터|19990101|unavailable|mismatch',logs), 'privacy or outage')
     first = 0 if direct_test else 3
+    second = 2 if all_test else 3
     for item, count in [('stage1 token-requests ok',first), ('stage1 sms accepted',first), ('stage1 results ok',first),
-                        ('stage2 create ok',3), ('stage2 auth accepted',3), ('stage2 resend accepted',3),
-                        ('stage2 verify rejected',3), ('stage2 verify ok',3)]:
+                        ('stage2 create ok',second), ('stage2 auth accepted',second), ('stage2 resend accepted',second),
+                        ('stage2 verify rejected',second), ('stage2 verify ok',second)]:
         check(logs.count('Mobile-OK ' + item) == count, 'incorrect event count ' + item)
-    if direct_test:
+    if all_test:
+        print('PASS 14 flows across 4 Platform clients: 2 Bridge, 5 market, 7 Java, 14 SMS requests, 14 explicit resends, 28 verifications, no duplicates or fixture identifiers')
+    elif direct_test:
         check(not (root / 'stage3.once').exists(), 'stage 3 permission consumed')
         print('PASS 2 -> 3 -> 2, three Bridge and three direct Java, one legacy, in-flight issued and SMS pending, wrong OTP, resend, invalid credential, no duplicates or fixture identifiers')
     else:

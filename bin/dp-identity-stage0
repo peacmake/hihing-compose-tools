@@ -10,19 +10,21 @@ if [[ $# == 0 || ( $# == 1 && $1 == --plan ) ]]; then
   echo "Active pilot: prepare-1 (same stage 0) -> status -> stage-1. Recovery: restore-0, then rollback if needed."
   echo "Active stage 1: prepare-2 (same stage 1) -> status -> stage-2. Recovery: restore-1."
   echo "Active stage 2: prepare-3 -> dp-platform (separately) -> status -> stage-3. Recovery: restore-2."
+  echo "Active stage 3 pilot: dp-platform (separately) -> status -> stage-3-all. Recovery: restore-pilot or rollback."
   exit 0
 fi
 [[ $# == 2 && $1 == --apply && $(id -un) == hsmaster && $HOME == /home/hsmaster ]] || exit 2
 [[ $(<"$HOME/.hihing-deploy-profile") == hs ]] || exit 2
 case "$2" in
-  rollback|restore-0|restore-1|restore-2|status) exec ssh -T -o BatchMode=yes hihing-prod-deploy identity-stage0 "$2" </dev/null ;;
-  preflight|install-java|install-bridge|upgrade-bridge|prepare-1|stage-1|prepare-2|stage-2|prepare-3|stage-3|pilot) ;;
+  rollback|restore-0|restore-1|restore-2|restore-pilot|status) exec ssh -T -o BatchMode=yes hihing-prod-deploy identity-stage0 "$2" </dev/null ;;
+  preflight|install-java|install-bridge|upgrade-bridge|prepare-1|stage-1|prepare-2|stage-2|prepare-3|stage-3|stage-3-all|pilot) ;;
   *) exit 2 ;;
 esac
 # A rollback must never require a working Git remote, build, image or healthy Java service.
 check=--check
 if [[ $2 == prepare-2 || $2 == stage-2 ]]; then check=--check-2; fi
 if [[ $2 == prepare-3 || $2 == stage-3 ]]; then check=--check-3; fi
+if [[ $2 == stage-3-all ]]; then check=--check-all; fi
 checked=$("$dir/prepare-identity-stage0" "$check")
 release=$(tail -n1 <<<"$checked")
 digest=$(sha256sum "$release/manifest.json" | cut -d' ' -f1)

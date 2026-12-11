@@ -155,10 +155,11 @@ def main():
     require(Path.home() == HOME and Path(__file__).resolve().parent.parent == TOOLS
             and (HOME / '.hihing-deploy-profile').read_text().strip() == 'hs', 'staging only')
     require(sys.argv[1:] in ([], ['--package'], ['--check'], ['--package-2'], ['--check-2'],
-                             ['--package-3'], ['--check-3']), 'invalid action')
+                             ['--package-3'], ['--check-3'], ['--package-all'], ['--check-all']), 'invalid action')
     with (STATE / 'deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        direct = sys.argv[1:] in (['--package-3'], ['--check-3'])
+        all_users = sys.argv[1:] in (['--package-all'], ['--check-all'])
+        direct = all_users or sys.argv[1:] in (['--package-3'], ['--check-3'])
         meta, live = snapshot(direct)
         print(json.dumps(meta, sort_keys=True), flush=True)
         if not sys.argv[1:]:
@@ -175,11 +176,22 @@ def main():
                         and old['source']['market'] == meta['source']['market']):
                     matches.append(hashlib.sha256(prior.read_bytes()).hexdigest())
             require(len(matches) == 1, 'unique stage 2 release')
-            target = base / (name + '-direct')
-            data = json.dumps(dict(meta, stage2_pin=matches[0], java_relay=True, direct=True), indent=2) + '\n'
-            if sys.argv[1] == '--package-3':
-                require(not target.exists(), 'already packaged, use --check-3')
-                sp.run([sys.executable, '-u', TOOLS / 'tests/identity-stage0-staging.py', '--phase3'],
+            target = base / (name + ('-all' if all_users else '-direct'))
+            plan = dict(meta, stage2_pin=matches[0], java_relay=True, direct=True)
+            if all_users:
+                pilots = []
+                for path in base.glob('*-direct/manifest.json'):
+                    pilot = json.loads(path.read_bytes())
+                    if (pilot.get('stage2_pin') == matches[0] and pilot.get('direct') is True
+                            and pilot['images'] == meta['images'] and pilot.get('java_relay') is True):
+                        pilots.append(hashlib.sha256(path.read_bytes()).hexdigest())
+                require(len(pilots) == 1, 'unique stage 3 pilot release')
+                plan.update(pilot_pin=pilots[0], scope='all')
+            data = json.dumps(plan, indent=2) + '\n'
+            if sys.argv[1] in ('--package-3','--package-all'):
+                require(not target.exists(), 'already packaged, use the matching check')
+                sp.run([sys.executable, '-u', TOOLS / 'tests/identity-stage0-staging.py',
+                        '--all' if all_users else '--phase3'],
                        check=True, timeout=480)
                 require(snapshot(True) == (meta, live), 'source or staging drift')
                 target.mkdir(mode=0o700)

@@ -77,15 +77,17 @@ with tempfile.TemporaryDirectory() as tmp:
                     'prepare-2', 'stage-3 ' + pin, 'prepare-2 ' + pin + ';id',
                     'prepare-3 ' + pin, 'restore-2', 'stage-3', 'restore-2 ' + pin, 'prepare-3 ' + pin + ';id',
                     'stage-3 ' + pin + ' extra', 'stage-4 ' + pin, 'prepare-3',
+                    'stage-3-all ' + pin, 'stage-3-all', 'stage-3-all ' + pin + ';id', 'stage-3-all ' + pin + ' extra',
+                    'restore-pilot', 'restore-pilot ' + pin, 'stage-3-all *',
                     'restore-0 ' + pin, 'stage-1 ' + pin + ' extra', 'preflight ' + pin, 'install-java ' + pin, 'install-bridge ' + pin,
                     'upgrade-bridge ' + pin, 'upgrade-bridge', 'upgrade-java ' + pin, 'upgrade-bridge ' + pin + ' extra',
                     'pilot ' + pin, 'pilot', 'install-market ' + pin, 'install-java bad', 'status extra',
                     'install-java ' + pin + ';id', 'rollback\nid', 'pilot ' + pin + ' extra', 'restart platform']:
         result = sp.run(['bash', script], env=dict(env, SSH_ORIGINAL_COMMAND='identity-stage0 ' + command),
                         capture_output=True, text=True)
-        if command.split()[0] in ('status', 'rollback', 'restore-0', 'restore-1', 'restore-2') and len(command.split()) == 1 or command in [
+        if command.split()[0] in ('status', 'rollback', 'restore-0', 'restore-1', 'restore-2', 'restore-pilot') and len(command.split()) == 1 or command in [
                 verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot',
-                                             'prepare-1', 'stage-1', 'prepare-2', 'stage-2', 'prepare-3', 'stage-3')]:
+                                             'prepare-1', 'stage-1', 'prepare-2', 'stage-2', 'prepare-3', 'stage-3', 'stage-3-all')]:
             assert result.stdout.strip() == '-n /usr/local/sbin/hihing-identity-stage0 ' + command
         else:
             assert result.returncode == 126 and not result.stdout
@@ -215,6 +217,46 @@ with tempfile.TemporaryDirectory() as tmp:
                     g['run'](['stage-3', digest])
                     assert route.read_text() == 'java\n' and not ticket.exists() and stage.read_text() == '2\n'
                     g['run'](['status'])
+                    reject(g['run'], ['stage-3-all', digest])
+                    all_file, permission = root / 'all.json', root / 'all.once'
+                    full = dict(direct, scope='all', pilot_pin=digest, module_sha256='e'*64,
+                                source=dict(direct['source'],platform='4'*40, tools='5'*40))
+                    all_file.write_text(json.dumps(full))
+                    full_pin = hashlib.sha256(all_file.read_bytes()).hexdigest()
+                    reject(g['run'], ['stage-3-all', full_pin])
+                    permission.write_text(digest)
+                    reject(g['run'], ['stage-3-all', full_pin])
+                    permission.write_text(full_pin)
+                    reject(g['run'], ['stage-3-all', digest])
+                    all_file.write_text(json.dumps(dict(full, pilot_pin=pin)))
+                    reject(g['run'], ['stage-3-all', full_pin])
+                    all_file.write_text(json.dumps(full))
+                    g['platforms'].side_effect = SystemExit('old Platform')
+                    reject(g['run'], ['stage-3-all', full_pin])
+                    assert permission.exists() and route.read_text() == 'java\n'
+                    g['platforms'].side_effect = [None,None,SystemExit('failed post-check')]
+                    reject(g['run'], ['stage-3-all', full_pin])
+                    assert not permission.exists() and route.read_text() == 'java\n'
+                    g['platforms'].side_effect = None
+                    permission.write_text(full_pin)
+                    g['run'](['stage-3-all', full_pin])
+                    assert route.read_text() == 'java-all\n' and not permission.exists()
+                    g['run'](['status'])
+                    for verb in ('restore-0','restore-1','restore-2'):
+                        reject(g['run'],[verb])
+                    g['run'](['restore-pilot'])
+                    reject(g['run'], ['stage-3-all', full_pin])
+                    reject(g['run'], ['restore-pilot'])
+                    assert route.read_text() == 'java\n'
+                    permission.write_text(full_pin)
+                    g['run'](['stage-3-all',full_pin])
+                    with patch.dict(g, platforms=Mock(side_effect=AssertionError)):
+                        g['run'](['rollback'])
+                    assert route.read_text() == 'market\n' and stage.read_text() == '0\n'
+                    print('PASS all users: prior pin, one-shot approval, failed activation, pilot and emergency market restores')
+                    all_file.unlink()
+                    route.write_text('java\n')
+                    stage.write_text('2\n')
                     reject(g['run'], ['restore-0'])
                     reject(g['run'], ['restore-1'])
                     g['run'](['restore-2'])
