@@ -90,6 +90,32 @@ with tempfile.TemporaryDirectory() as tmp:
                """fetch('http://hihing-user-identity-bridge:8080/health').then(r=>r.json())
                .then(j=>process.exit(j.service==='hihing-user-identity-bridge'?0:1)).catch(()=>process.exit(1))""")
         print('PASS isolated front -> Bridge and both Bridge workers -> Java', flush=True)
+        route = root / 'route'
+        route.write_text('market\n')
+        (root / 'approved.json').write_text('previous')
+        (root / 'next.json').write_text('candidate')
+        g.update(ROUTE=route, legacy_market=lambda *_: None, networks=lambda *_: None, platforms=lambda *_: None)
+        def slots():
+            return [g['healthy'](g['ROLES']['bridge'] + '-' + i)['Id'] for i in ('1','2','router')]
+        original = slots()
+        meta = dict(images=images)
+        def inject(_):
+            raise RuntimeError('synthetic post-stop failure')
+        g['networks'] = inject
+        try:
+            g['rotate'](cfg, meta, token, meta, token + '-new')
+            raise AssertionError('unexpected promotion')
+        except RuntimeError as err:
+            check(str(err) == 'synthetic post-stop failure', 'unexpected failure')
+        check(slots() == original and (root / 'approved.json').read_text() == 'previous', 'restore workers')
+        print('PASS previous workers restored after simulated post-stop failure', flush=True)
+        g['networks'] = lambda *_: None
+        g['rotate'](cfg, meta, token, meta, token + '-new')
+        after = slots()
+        check(after[2] == original[2] and not set(after[:2]).intersection(original)
+              and (root / 'approved.json').read_text() == 'candidate' and route.read_text() == 'market\n',
+              'Bridge upgrade')
+        print('PASS warm Bridge upgrade, unchanged router and market route', flush=True)
     finally:
         ids = docker('ps', '-aq', '--no-trunc', '--filter', 'label=' + label).splitlines()
         if ids:

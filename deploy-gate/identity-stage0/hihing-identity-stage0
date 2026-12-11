@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Restricted initial installation only. No shell, service replacement, downloads or user-supplied paths."""
+"""Initial install and approved Bridge-only upgrades. No shell, downloads or user-supplied paths."""
 import fcntl
 import grp
 import hashlib
@@ -160,12 +160,15 @@ def launch(name, image, nets, probe, options, cmd, env, pin):
 
 def verify(role, cfg, meta, pin):
     service = ROLES[role]
+    baseline = ROOT / 'initial.json'
+    stable = hashlib.sha256(trusted(baseline, 0o600)).hexdigest() if baseline.exists() else pin
     for slot in ('1', '2', 'router'):
         name = service + '-' + slot
         obj = healthy(name)
         router = slot == 'router'
         expected = cfg['nginx_image'] if router else runtime_id(meta, role)
-        check(obj['Image'] == expected and obj['Config']['Labels']['kr.co.hihing.stage0'] == pin
+        label = stable if role == 'java' or router else pin
+        check(obj['Image'] == expected and obj['Config']['Labels']['kr.co.hihing.stage0'] == label
               and not obj['HostConfig']['PortBindings'] and obj['HostConfig']['ReadonlyRootfs'], name)
         nets = {BACK} if role == 'java' else ({FRONT, BACK} if router else {BACK, OUT})
         check(set(obj['NetworkSettings']['Networks']) == nets, 'unexpected network ' + name)
@@ -187,12 +190,20 @@ def install(role, cfg, meta, pin):
     names = set(docker('ps', '-a', '--format', '{{.Names}}').splitlines())
     check(all(service + '-' + slot not in names for slot in ('1', '2', 'router')), 'existing instance')
     load_image(role, meta, sys.stdin.buffer)
+    for slot in ('1', '2'):
+        worker(service + '-' + slot, role, cfg, meta, pin)
+    router(role, service, cfg, meta, pin)
+
+
+def worker(name, role, cfg, meta, pin):
     probe = ("bash -ec 'exec 3<>/dev/tcp/127.0.0.1/8080; printf \"GET /health HTTP/1.0\\r\\n\\r\\n\" >&3; head -1 <&3 | grep -q \" 200 \"'"
              if role == 'java' else """node -e "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" """)
     opts = ['--group-add', str(cfg['key_gid']), '--mount', 'type=bind,src=' + str(ROOT / 'key.dat') + ',dst=/run/identity/key.dat,readonly']
-    for slot in ('1', '2'):
-        launch(service + '-' + slot, runtime_id(meta, role), [BACK] if role == 'java' else [BACK, OUT],
-               probe, opts, [], environment(role, cfg), pin)
+    launch(name, runtime_id(meta, role), [BACK] if role == 'java' else [BACK, OUT],
+           probe, opts, [], environment(role, cfg), pin)
+
+
+def router(role, service, cfg, meta, pin):
     conf = ROOT / (role + '.conf')
     publish(conf, trusted(ROOT / 'router.conf').decode().replace('@SERVICE@', service))
     public = BACK if role == 'java' else FRONT
@@ -204,6 +215,88 @@ def install(role, cfg, meta, pin):
            ['--user=10001:10001', '--mount', 'type=bind,src=' + str(conf) + ',dst=/routes/nginx.conf,readonly',
             '--entrypoint=nginx'], ['-c', '/routes/nginx.conf', '-g', 'daemon off;'], {}, pin)
     verify(role, cfg, meta, pin)
+
+
+def refresh_bridge():
+    service = ROLES['bridge']
+    name = service + '-router'
+    for slot in ('1', '2'):
+        upstream = service + '-' + slot
+        ip = healthy(upstream)['NetworkSettings']['Networks'][BACK]['IPAddress']
+        actual = docker('exec', name, 'curl', '-fsS', '--max-time', '3', '-o', '/dev/null',
+                        '-w', '%{remote_ip}', 'http://' + upstream + ':8080/health')
+        check(ip and ip == actual, 'worker DNS')
+    master = docker('exec', name, 'cat', '/tmp/nginx.pid')
+    check(master.isdigit(), 'private router pid')
+    def children():
+        return set(docker('exec', name, 'cat', '/proc/' + master + '/task/' + master + '/children').split())
+    previous = children()
+    check(previous, 'private router worker')
+    docker('exec', name, 'nginx', '-c', '/routes/nginx.conf', '-s', 'reload')
+    for _ in range(100):
+        current = children()
+        if current and previous.isdisjoint(current):
+            return
+        time.sleep(0.2)
+    raise SystemExit('STOP private router reload')
+
+
+def check_update(meta, candidate):
+    check(all(meta[k] == candidate[k] for k in ('stage', 'route', 'release', 'module_sha256'))
+          and meta['source']['platform'] == candidate['source']['platform']
+          and meta['images']['java'] == candidate['images']['java']
+          and meta['files']['java']['config'] == candidate['files']['java']['config']
+          and meta['images']['bridge'] != candidate['images']['bridge']
+          and re.fullmatch('sha256:' + SHA, candidate['images']['bridge']), 'Bridge-only update')
+
+
+def rotate(cfg, meta, pin, candidate, target):
+    names = [ROLES['bridge'] + '-' + i for i in ('1', '2')]
+    old = {n: healthy(n)['Id'] for n in names}
+    occupied = set(docker('ps', '-a', '--format', '{{.Names}}').splitlines())
+    check(all(n + suffix not in occupied for n in names for suffix in ('-previous', '-next')), 'occupied slot')
+    moved, promoted = [], []
+    try:
+        for n in names:
+            worker(n + '-next', 'bridge', cfg, candidate, target)
+        for n in names:
+            docker('rename', old[n], n + '-previous')
+            moved.append(n)
+            docker('rename', n + '-next', n)
+            promoted.append(n)
+        refresh_bridge()
+        verify('bridge', cfg, candidate, target)
+        platforms(cfg, candidate)
+        for n in names:
+            docker('stop', old[n])
+        networks(cfg)
+        verify('bridge', cfg, candidate, target)
+        platforms(cfg, candidate)
+        legacy_market(cfg)
+        check(trusted(ROUTE).strip() == b'market', 'route drift')
+        os.replace(ROOT / 'next.json', ROOT / 'approved.json')
+    except BaseException:
+        for n in reversed(promoted):
+            docker('rename', n, n + '-next')
+        for n in reversed(moved):
+            docker('rename', old[n], n)
+            if not inspect('container', old[n])['State']['Running']:
+                docker('start', old[n])
+        if moved:
+            for _ in range(45):
+                if all(inspect('container', n)['State']['Health']['Status'] == 'healthy' for n in names):
+                    break
+                time.sleep(1)
+            refresh_bridge()
+        for n in names:
+            ids = docker('ps', '-aq', '--no-trunc', '--filter', 'name=^/' + n + '-next$',
+                         '--filter', 'label=kr.co.hihing.stage0=' + target).splitlines()
+            if len(ids) == 1:
+                docker('rm', '-f', ids[0])
+        verify('bridge', cfg, meta, pin)
+        raise
+    for ident in old.values():
+        docker('rm', ident)
 
 
 def platforms(cfg, meta):
@@ -228,7 +321,7 @@ def platforms(cfg, meta):
 
 def run(args):
     check(args in (['status'], ['rollback']) or (len(args) == 2
-          and args[0] in ('preflight', 'install-java', 'install-bridge', 'pilot')
+          and args[0] in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot')
           and re.fullmatch(SHA, args[1])), 'invalid command')
     for folder in (ROOT, ROUTE.parent):
         st = folder.lstat()
@@ -240,7 +333,8 @@ def run(args):
         return
     manifest = trusted(ROOT / 'approved.json', 0o600)
     pin = hashlib.sha256(manifest).hexdigest()
-    check(args == ['status'] or args[1] == pin, 'approved digest')
+    upgrade = args[0] == 'upgrade-bridge'
+    check(args == ['status'] or upgrade or args[1] == pin, 'approved digest')
     meta = json.loads(manifest)
     check(meta['stage'] == 0 and meta['route'] == 'market'
           and all(re.fullmatch('sha256:' + SHA, meta['images'][role]) for role in ROLES), 'stage')
@@ -268,6 +362,16 @@ def run(args):
         else:
             verify('bridge', cfg, meta, pin)
             platforms(cfg, meta)
+            if upgrade:
+                check(time.time() - ROUTE.stat().st_mtime >= 660, 'existing transaction drain')
+                trusted(ROOT / 'initial.json', 0o600)
+                data = trusted(ROOT / 'next.json', 0o600)
+                check(hashlib.sha256(data).hexdigest() == args[1], 'unapproved upgrade')
+                candidate = json.loads(data)
+                check_update(meta, candidate)
+                load_image('bridge', candidate, sys.stdin.buffer)
+                rotate(cfg, meta, pin, candidate, args[1])
+                pin = args[1]
     after = legacy_market(cfg)
     check(all(market[k] == after[k] for k in ('Id', 'RestartCount'))
           and market['State']['StartedAt'] == after['State']['StartedAt'], 'market changed')

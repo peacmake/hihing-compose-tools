@@ -73,12 +73,13 @@ with tempfile.TemporaryDirectory() as tmp:
         f.chmod(0o755)
     env = dict(PATH=tmp + ':/usr/bin:/bin', SSH_CLIENT='127.0.0.1 0 22')
     for command in ['status', 'rollback', 'preflight ' + pin, 'install-java ' + pin, 'install-bridge ' + pin,
+                    'upgrade-bridge ' + pin, 'upgrade-bridge', 'upgrade-java ' + pin, 'upgrade-bridge ' + pin + ' extra',
                     'pilot ' + pin, 'pilot', 'install-market ' + pin, 'install-java bad', 'status extra',
                     'install-java ' + pin + ';id', 'rollback\nid', 'pilot ' + pin + ' extra', 'restart platform']:
         result = sp.run(['bash', script], env=dict(env, SSH_ORIGINAL_COMMAND='identity-stage0 ' + command),
                         capture_output=True, text=True)
         if command.split()[0] in ('status', 'rollback') and len(command.split()) == 1 or command in [
-                verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'pilot')]:
+                verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot')]:
             assert result.stdout.strip() == '-n /usr/local/sbin/hihing-identity-stage0 ' + command
         else:
             assert result.returncode == 126 and not result.stdout
@@ -121,3 +122,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 reject(g['run'], ['pilot', approved])
                 assert route.read_text() == 'market\n'
 print('PASS missing approval, stale Platform, one-shot pilot, rollback without Git, Docker or SDK')
+
+prior = dict(stage=0, route='market', release='old', module_sha256=pin, source=dict(platform='stable'),
+             images=dict(java='same', bridge='old'), files=dict(java=dict(config='same')))
+updated = dict(prior, images=dict(java='same', bridge='sha256:' + pin))
+g['check_update'](prior, updated)
+for bad in [prior, dict(updated, stage=1), dict(updated, route='bridge'), dict(updated, release='other'),
+            dict(updated, module_sha256='other'), dict(updated, source=dict(platform='other')),
+            dict(updated, files=dict(java=dict(config='other'))), dict(updated, images=dict(java='other', bridge='sha256:' + pin))]:
+    reject(g['check_update'], prior, bad)
+print('PASS Bridge-only update rejects Java, Platform, stage and route drift')
