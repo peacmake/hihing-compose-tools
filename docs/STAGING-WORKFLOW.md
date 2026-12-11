@@ -52,3 +52,11 @@ HS 저장소의 `.git/hooks/pre-commit` 이 커밋을 막는다. 긴급 시에�
 ## 설치
 
 `~/bin` 에 복사해서 쓴다: `install -m 755 bin/hs-sync ~/bin/hs-sync` (또는 `install-hihing-compose-tools.sh` 가 `/usr/local/bin` 에 설치).
+
+## 본인인증 Java 배포
+
+스테이징의 공용 nginx는 본인인증 전용망에서만 `hihing-user-identity:8080`을 받는다. 공개 포트를 추가하지 않는다. 전용망은 Docker의 internal 네트워크인 `hihing-user-identity-staging`이다. 공용 nginx의 이 망에만 `identity-ingress-hs`와 `hihing-user-identity` 별칭을 둔다. 리스너는 전자의 주소에만 바인딩하며 후자를 Host로 확인한다. `bin/identity-pool.py`의 `render`가 이 망의 서브넷과 게이트웨이에 맞게 설정을 생성한다. 이 설정은 스테이징의 내부 upstream 설정에서 포함한다. 전용망과 별칭은 nginx를 재생성해도 유지하도록 스테이징 Compose에도 지정한다.
+
+- `~/hihing-compose-tools/bin/dcr hihing-user-identity`로 기존 두 대를 순차 교체한다. 시작과 종료 시 `python3 bin/identity-pool.py check`로 두 서버의 실제 응답을 확인한다. 이 명령은 이미 통합된 스테이징용이며 운영 전환 게이트에는 적용하지 않는다.
+- 새 인스턴스를 전용망에 올려 헬스를 확인한 뒤 기존 이름을 넘긴다. nginx가 Docker DNS를 다시 조회해 두 대상에 분산하는지 확인하고, 이전 인스턴스의 요청이 끝나면 제거한다. 교체 중 대상 확인이나 요청 종료 확인이 실패하면 기존 이름을 복구하고 다시 검증한다. 본인인증 POST는 자동 재시도하지 않는다.
+- 스테이징 Java는 시험 키를 쓰는 암호화 전용 모드다. 일반 앱의 실인증 중계 대상은 이 배포 명령으로 변경하지 않는다. 별도 Java 프록시가 필요하던 과거 0단계 패키지 검사는 이 환경의 인수 기준으로 사용하지 않는다.

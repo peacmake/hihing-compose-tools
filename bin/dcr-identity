@@ -10,6 +10,7 @@ case "$1" in
   *) exit 2 ;;
 esac
 svc=$1
+pool="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/identity-pool.py"
 state="$HOME/.local/state/hihing-identity-staging"
 network=hihing-user-identity-staging
 keys=hihing-identity-synthetic-v1
@@ -34,6 +35,9 @@ check_source() {
 }
 rev=$(git -C "$repo" rev-parse HEAD)
 check_source
+if [[ $svc == hihing-user-identity ]]; then
+  python3 "$pool" check
+fi
 image="$svc:hs-${rev:0:12}"
 echo "dcr $svc origin/master=$rev"
 if [[ $svc == hihing-user-identity ]]; then
@@ -115,8 +119,7 @@ if [[ $svc == hihing-user-identity ]]; then
 else
   probe="node -e \"fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
 fi
-# Stable private endpoint. A Docker alias disappears too late during docker stop:
-# callers can hit a listener that has already begun shutting down.
+# Only the historical Bridge rehearsal uses its own proxy.
 route_dir="$state/routes/$svc"
 router="$svc-router"
 mkdir -p "$route_dir"
@@ -234,6 +237,16 @@ for index in 1 2; do
   docker network connect --alias "target-${candidate:0:12}" "$network" "$candidate"
   docker network disconnect "$network-warm" "$candidate"
   docker exec "$candidate" sh -ec "$probe"
+  if [[ $svc == hihing-user-identity ]]; then
+    ready=$candidate
+    # The helper verifies the peer and drains or rolls back before any removal.
+    candidate=''
+    python3 "$pool" promote "$name" "$old" "$ready"
+    docker stop --time 25 "$old" >/dev/null
+    docker rm "$old" >/dev/null
+    echo "$name healthy $rev"
+    continue
+  fi
   peer=$(docker ps -q --no-trunc --filter "name=^/$svc-$((3-index))$" --filter "label=$owner=1" --filter health=healthy)
   if [[ -n $peer ]]; then
     aliases=$(docker inspect -f '{{json (index .NetworkSettings.Networks "hihing-user-identity-staging").Aliases}}' "$peer")
@@ -255,3 +268,6 @@ for index in 1 2; do
   echo "$name healthy $rev"
 done
 check_source
+if [[ $svc == hihing-user-identity ]]; then
+  python3 "$pool" check
+fi
