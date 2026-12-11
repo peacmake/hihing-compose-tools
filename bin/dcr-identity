@@ -5,18 +5,28 @@ umask 077
 [[ $# == 1 && $(id -un) == hsmaster && $HOME == /home/hsmaster ]]
 [[ $(tr -d '[:space:]' < "$HOME/.hihing-deploy-profile") == hs ]]
 case "$1" in
-  mobile-ok-java) repo="$HOME/hihing-platform-api" ;;
-  hihing-user-identity) repo="$HOME/market_backend" ;;
+  hihing-user-identity) repo="$HOME/hihing-platform-api" ;;
+  hihing-user-identity-bridge) repo="$HOME/market_backend" ;;
   *) exit 2 ;;
 esac
 svc=$1
 state="$HOME/.local/state/hihing-identity-staging"
-network=hihing-identity-staging
+network=hihing-user-identity-staging
 keys=hihing-identity-synthetic-v1
 owner=kr.co.hihing.identity-staging
 mkdir -p "$state"
 exec 9>"$state/deploy.lock"
 flock -n 9 || { echo "본인인증 배포가 진행 중입니다." >&2; exit 1; }
+# The old Node service used the new Java name. Reject any such collision
+# before creating a release or reloading a router.
+for slot in 1 2 router; do
+  existing=$(docker ps -aq --no-trunc --filter "name=^/$svc-$slot$")
+  if [[ -n $existing ]]; then
+    [[ $(docker inspect -f '{{index .Config.Labels "kr.co.hihing.identity-service"}}' "$existing") == "$svc" &&
+       $(docker inspect -f '{{index .Config.Labels "kr.co.hihing.identity-staging"}}' "$existing") == 1 ]] ||
+      { echo "$svc-$slot 기존 역할 불일치. 배포 중단." >&2; exit 1; }
+  fi
+done
 check_source() {
   [[ $(git -C "$repo" branch --show-current) == master && -z $(git -C "$repo" status --porcelain) ]]
   git -C "$repo" fetch --quiet origin refs/heads/master:refs/remotes/origin/master
@@ -26,22 +36,23 @@ rev=$(git -C "$repo" rev-parse HEAD)
 check_source
 image="$svc:hs-${rev:0:12}"
 echo "dcr $svc origin/master=$rev"
-if [[ $svc == mobile-ok-java ]]; then
-  verify="hihing-mobile-ok-verify:staging-${rev:0:12}"
-  git -C "$repo" archive "$rev:services/mobile-ok" | docker build --target verification \
+if [[ $svc == hihing-user-identity ]]; then
+  verify="hihing-user-identity-verify:staging-${rev:0:12}"
+  git -C "$repo" archive "$rev:services/hihing-user-identity" | docker build --target verification \
     --label "org.opencontainers.image.revision=$rev" -t "$verify" -
   docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL "$verify"
-  git -C "$repo" archive "$rev:services/mobile-ok" | docker build --target runtime \
+  git -C "$repo" archive "$rev:services/hihing-user-identity" | docker build --target runtime \
     --build-arg "RELEASE_COMMIT=$rev" -t "$image" -
 else
   # Never send the legacy config/, keys, uploads or unrelated code to the builder.
   git -C "$repo" archive "$rev" package.json package-lock.json tsconfig.json \
-    services/hihing-user-identity src/user-identity.ts \
+    services/hihing-user-identity-bridge src/user-identity-bridge.ts \
     src/modules/identity-verification/{identity-verification-type.ts,identity-verification.service.ts,mobile-ok-migration.ts,mok_Key_Manager_v1.0.3.js,dto/identity-verification.dto.ts} |
-    docker build --build-arg "RELEASE_COMMIT=$rev" -f services/hihing-user-identity/Dockerfile -t "$image" -
+    docker build --build-arg "RELEASE_COMMIT=$rev" -f services/hihing-user-identity-bridge/Dockerfile -t "$image" -
 fi
 check_source
 [[ $(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image") == "$rev" ]]
+[[ $(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.title"}}' "$image") == "$svc" ]]
 for net in "$network" "$network-warm"; do
   if ! docker network inspect "$net" >/dev/null 2>&1; then
     docker network create --internal --label "$owner=1" "$net" >/dev/null
@@ -49,14 +60,14 @@ for net in "$network" "$network-warm"; do
   [[ $(docker network inspect -f '{{.Internal}} {{index .Labels "kr.co.hihing.identity-staging"}}' "$net") == 'true 1' ]]
 done
 if ! docker volume inspect "$keys" >/dev/null 2>&1; then
-  [[ $svc == mobile-ok-java ]] || { echo "먼저 mobile-ok-java를 배포하세요." >&2; exit 1; }
+  [[ $svc == hihing-user-identity ]] || { echo "먼저 hihing-user-identity를 배포하세요." >&2; exit 1; }
   docker volume create --label "$owner=1" "$keys" >/dev/null
   docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --entrypoint java \
     -v "$keys:/synthetic" "$verify" -cp 'build/classes:build/test-classes:build/deps/*' \
     com.hihing.mobileok.Rehearsal /synthetic keys-only
 fi
 [[ $(docker volume inspect -f '{{index .Labels "kr.co.hihing.identity-staging"}}' "$keys") == 1 ]]
-for field in USER_IDENTITY_SECRET ROUTE_SECRET CRYPTO_SECRET INTERNAL_RELAY_SECRET; do
+for field in BRIDGE_SECRET ROUTE_SECRET CRYPTO_SECRET INTERNAL_RELAY_SECRET; do
   if [[ ! -s $state/$field ]]; then openssl rand -hex 32 > "$state/$field"; fi
   [[ $(<"$state/$field") =~ ^[a-f0-9]{64}$ ]]
 done
@@ -71,30 +82,30 @@ trap cleanup EXIT
   echo MOBILE_OK_KEY_PASSWORD=synthetic-test-only
   echo MOBILE_OK_KEY_FILE=/synthetic/synthetic.dat
   echo "MOBILE_OK_CRYPTO_SECRET=$(<"$state/CRYPTO_SECRET")"
-  if [[ $svc == mobile-ok-java ]]; then
+  if [[ $svc == hihing-user-identity ]]; then
     echo MOBILE_OK_PROVIDER_ENV=development
     echo MOBILE_OK_SITE_URL=https://mobile-ok-fixture.invalid
     echo MOBILE_OK_CRYPTO_ONLY=1
     echo "MOBILE_OK_INTERNAL_RELAY_SECRET=$(<"$state/INTERNAL_RELAY_SECRET")"
   else
-    echo HIHING_USER_IDENTITY_PROFILE=staging
+    echo HIHING_IDENTITY_BRIDGE_PROFILE=staging
     echo NODE_ENV=development
     echo DEV_SITE_URL=https://mobile-ok-fixture.invalid
     echo MOBILE_OK_MARKET_STAGE=0
     echo MOBILE_OK_PILOT_PHONES=01000000000
-    echo MOBILE_OK_INTERNAL_RELAY_URL=http://mobile-ok-java:8080
-    echo "MOBILE_OK_USER_IDENTITY_SECRET=$(<"$state/USER_IDENTITY_SECRET")"
+    echo MOBILE_OK_INTERNAL_RELAY_URL=http://hihing-user-identity:8080
+    echo "MOBILE_OK_BRIDGE_SECRET=$(<"$state/BRIDGE_SECRET")"
     echo "MOBILE_OK_ROUTE_SECRET=$(<"$state/ROUTE_SECRET")"
   fi
 } > "$envfile"
-if [[ $svc == mobile-ok-java ]]; then
+if [[ $svc == hihing-user-identity ]]; then
   probe="bash -ec 'exec 3<>/dev/tcp/127.0.0.1/8080; printf \"GET /health HTTP/1.0\\r\\n\\r\\n\" >&3; head -1 <&3 | grep -q \" 200 \"'"
 else
   probe="node -e \"fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
 fi
 # Stable private endpoint. A Docker alias disappears too late during docker stop:
 # callers can hit a listener that has already begun shutting down.
-route_dir="$state/$svc"
+route_dir="$state/routes/$svc"
 router="$svc-router"
 mkdir -p "$route_dir"
 chmod 755 "$route_dir"
@@ -161,7 +172,7 @@ EOF
   else
     mv "$config" "$route_dir/nginx.conf"
     docker run -d --name "$router" --network "$network" --network-alias "$svc" \
-      --label "$owner=1" --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
+      --label "$owner=1" --label "kr.co.hihing.identity-service=$svc" --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
       --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m --pids-limit 32 --memory 64m \
       --restart unless-stopped --health-cmd 'curl -fsS -o /dev/null http://127.0.0.1:8080/health' \
       --health-interval 5s --health-timeout 3s --health-retries 3 \
@@ -196,7 +207,7 @@ for index in 1 2; do
     [[ $(docker inspect -f '{{index .Config.Labels "kr.co.hihing.identity-staging"}}' "$old") == 1 ]]
   fi
   candidate=$(docker run -d --init --name "$name-warm-$$" --network "$network-warm" \
-    --label "$owner=1" --label "kr.co.hihing.commit=$rev" --env-file "$envfile" \
+    --label "$owner=1" --label "kr.co.hihing.identity-service=$svc" --label "kr.co.hihing.commit=$rev" --env-file "$envfile" \
     --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m --cap-drop ALL --security-opt no-new-privileges \
     --memory 512m --cpus 1 --pids-limit 256 --stop-timeout 25 --restart unless-stopped \
     --health-cmd "$probe" --health-interval 5s --health-timeout 3s --health-retries 4 \
@@ -213,7 +224,7 @@ for index in 1 2; do
   docker exec "$candidate" sh -ec "$probe"
   peer=$(docker ps -q --no-trunc --filter "name=^/$svc-$((3-index))$" --filter "label=$owner=1" --filter health=healthy)
   if [[ -n $peer ]]; then
-    aliases=$(docker inspect -f '{{json (index .NetworkSettings.Networks "hihing-identity-staging").Aliases}}' "$peer")
+    aliases=$(docker inspect -f '{{json (index .NetworkSettings.Networks "hihing-user-identity-staging").Aliases}}' "$peer")
     [[ $aliases == *"target-${peer:0:12}"* ]] || peer=''
   fi
   # Once nginx could be using the replacement, never discard it on an error.
@@ -222,7 +233,7 @@ for index in 1 2; do
   switch_route "$ready" "$peer"
   if [[ -n $old ]]; then
     docker stop --time 25 "$old" >/dev/null
-    if [[ $svc == hihing-user-identity && ${ROLLING_CHECK:-0} == 1 ]]; then
+    if [[ $svc == hihing-user-identity-bridge && ${ROLLING_CHECK:-0} == 1 ]]; then
       docker logs --since "${IDENTITY_CHECK_SINCE:-0}" "$old" 2>&1 | count_comparisons
     fi
     docker rm "$old" >/dev/null

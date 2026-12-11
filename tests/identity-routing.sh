@@ -28,9 +28,29 @@ grep -q 'server target-abcdef987654:8080;' "$work/nginx.conf"
 grep -q 'proxy_next_upstream off;' "$work/nginx.conf"
 header=stale
 if (switch_route 0123456789abcdef '') 2>/dev/null; then exit 1; fi
-if "$root/bin/dcr" hihing-user-identity extra 2>/dev/null; then exit 1; fi
+for service in hihing-user-identity hihing-user-identity-bridge; do
+  if "$root/bin/dcr" "$service" extra 2>/dev/null; then exit 1; fi
+done
 echo 'PASS wait for old workers, reject stale generation, disallow multi-target replacement'
 
 sample=$(printf 'compare results match\033[0m\ncompare auth-requests mismatch\033[0m\ncompare token-requests unavailable\n' | count_comparisons)
 [[ $sample == 'retired replica comparisons: match=1 unavailable=1 mismatch=1' ]]
 echo 'PASS ANSI-safe comparison counts'
+
+# A matching container name alone must never turn the former Node process into Java.
+sed -n '/^for slot in 1 2 router; do/,/^done$/p' "$root/bin/dcr-identity" > "$work/role"
+[[ -s $work/role ]]
+svc=hihing-user-identity
+docker() {
+  case "$*" in
+    'ps '*) echo existing ;;
+    *identity-service*) echo "$reported" ;;
+    *identity-staging*) echo 1 ;;
+    *) return 1 ;;
+  esac
+}
+reported=hihing-user-identity-bridge
+if (source "$work/role") 2>/dev/null; then exit 1; fi
+reported=$svc
+source "$work/role"
+echo 'PASS reject name collisions across roles'
