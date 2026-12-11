@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import json
 
 repo=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(repo/'deploy-gate/identity-retire'))
@@ -18,8 +19,10 @@ from gateway import d, network, render, probe, JAVA, INGRESS, info, drained
 dp=runpy.run_path(str(repo/'bin/dp-identity-retire'))
 digests=set()
 for step in dp['STEPS']:
-    data=dp['bundle'](step)
-    assert data==dp['bundle'](step)
+    manifest=json.dumps(dict(bytes=4,revision='a'*40,stageHash='b'*64,sha256='c'*64,
+                             config='sha256:'+'d'*64,image='sha256:'+'e'*64)).encode()
+    data=dp['bundle'](step,manifest)
+    assert data==dp['bundle'](step,manifest)
     digest=hashlib.sha256(data).hexdigest()
     assert digest not in digests
     digests.add(digest)
@@ -36,11 +39,13 @@ for step in dp['STEPS']:
         with tempfile.TemporaryDirectory() as tmp:
             code=gate.replace(b'/run/hihing-identity-retire',os.fsencode(tmp)).replace(b'log() { logger',b'log() { :')
             def request(cmd):
-                return sp.run(['bash'],input=code,env=dict(os.environ,SSH_ORIGINAL_COMMAND=cmd,SSH_CLIENT='test'),
+                return sp.run(['bash','-c',code],input=b'test',env=dict(os.environ,SSH_ORIGINAL_COMMAND=cmd,SSH_CLIENT='test'),
                               capture_output=True,timeout=5).returncode
             (Path(tmp)/'result').write_text('PASS test\n')
             assert request('identity-retire '+'0'*64)==126 and request('identity-retire '+digest+' extra')==126
             assert request('identity-retire '+digest)==0 and (Path(tmp)/'request').read_text()==digest
+            if step=='release':
+                assert (Path(tmp)/'image.tar.gz').read_bytes()==b'test'
 print('PASS exact one-shot registration and distinct step digests',flush=True)
 if sys.argv[1:]!=['--drill']:
     sys.exit(0)
@@ -85,11 +90,22 @@ with tempfile.TemporaryDirectory() as tmp:
         start=info(gw)['State']['StartedAt']
         assert health(client)=='old'
         d('network','connect','--alias',INGRESS,'--alias',JAVA,api,gw)
-        cfg.write_bytes(header+render(network(api))+b'}\n')
+        relay=(repo/'deploy-gate/identity-retire/stage.inc').read_bytes()
+        assert relay.count(b'211.181.47.202')==2
+        fixture=relay.replace(b'211.181.47.202',b'127.0.0.1')
+        cfg.write_bytes(header+render(network(api))+b'server {listen 8110;\n'+fixture+b'}\n}\n')
         d('exec',gw,'nginx','-t')
         d('exec',gw,'nginx','-s','reload')
         time.sleep(1)
         addr=probe(gw,workers,api,crypto)
+        def relay_check(host,key):
+            return d('exec',gw,'curl','--noproxy','*','-sS','--max-time','3','-o','/dev/null',
+                     '-w','%{http_code}','-H','X-Forwarded-For: 127.0.0.1','-H','Authorization: Bearer '+key,
+                     '-d','{}','http://'+host+':8110/_hs/api/identity-verification/verify')
+        assert relay_check('127.0.0.1','fixture')=='400'
+        assert relay_check('127.0.0.1','invalid')=='401'
+        assert relay_check(addr,'fixture')=='403'
+        print('PASS stage-only ingress, spoofed IP 403, invalid credential 401, empty verify 400',flush=True)
         assert health(client)=='old'
         print('PASS both upstreams, old path still serving, private allowlist, 404/405/421',flush=True)
         d('network','connect',api,client)
@@ -98,6 +114,49 @@ with tempfile.TemporaryDirectory() as tmp:
         d('stop','--time','2',old)
         assert health(client)==JAVA
         assert d('exec',client,'getent','hosts',JAVA).split()[0]==addr
+        # Use retained containers with synthetic identities only. Exercise the actual
+        # stop and recovery order while the Java path remains on the new network.
+        import bridge
+        fake={}
+        for name in bridge.PINS:
+            net=front if name==bridge.ROUTER else crypto
+            alias=bridge.BRIDGE if name==bridge.ROUTER else name
+            cid=launch(net,node,['--network-alias',alias,'--user','1000','--restart','unless-stopped',
+                '--health-cmd','node -e "process.exit(0)"','--health-interval','1s','--entrypoint','node'],
+                ['-e',"""require('http').createServer((req,res)=>res.end(JSON.stringify({service:process.argv[1]}))).listen(8080)""",bridge.BRIDGE])
+            if name==bridge.ROUTER:
+                d('network','connect',crypto,cid)
+            fake[name]=cid
+        realpins=bridge.PINS
+        bridge.PINS=fake
+        bridge.FRONT,bridge.CRYPTO=front,crypto
+        bridge.PLATFORMS=[client]
+        bridge.STATE=Path(tmp)
+        bridge.ROUTE=Path(tmp)/'route'
+        bridge.ROUTE.write_text('java-all')
+        bridge.guard=lambda:None
+        bridge.ready=lambda:probe(gw,workers,api,crypto)
+        bridge.snapshot=lambda:info(gw)['State']['StartedAt']
+        bridge.monitor=lambda stop,checks:checks.append(health(client)==JAVA)
+        def test_info(name):
+            data=info(fake[name])
+            assert data['Name'].startswith('/'+prefix+'-')
+            data['Name']='/'+name
+            return data
+        bridge.info=test_info
+        bridge.drained=lambda name,port:drained(fake[name],port)
+        def test_command(*args):
+            if args[:3]==('exec',bridge.ROUTER,'nginx'):
+                return ''
+            return d(*args)
+        bridge.d=test_command
+        time.sleep(2)
+        bridge.stop()
+        assert all(info(v)['State']['Status']=='exited' for v in fake.values()) and health(client)==JAVA
+        bridge.restore()
+        assert all(info(v)['State']['Health']['Status']=='healthy' for v in fake.values())
+        assert health(client)==JAVA
+        print('PASS synthetic bridge stop, restore, Java continuous',flush=True)
         for key,code in [('invalid','401'),('fixture','400')]:
             assert d('exec',gw,'curl','-sS','-o','/dev/null','-w','%{http_code}','-H','Host: '+JAVA,
                      '-H','Authorization: Bearer '+key,'-d','{}','http://'+INGRESS+':8080/api/identity-verification/verify')==code

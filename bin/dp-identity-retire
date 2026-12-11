@@ -2,6 +2,8 @@
 """Use the existing one-shot registration protocol. A digest authorizes exactly one step."""
 import hashlib
 import io
+import json
+import runpy
 import os
 from pathlib import Path
 import subprocess as sp
@@ -10,17 +12,24 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT/'deploy-gate/identity-retire'
+STATE = Path.home()/'.local/state/identity-relay'
 STEPS = {'integrate':('transition.apply()',[]),
+         'release':('import release; release.apply()',['release.py','stage.inc']),
+         'stop-bridge':('import bridge; bridge.stop()',['bridge.py']),
+         'restore-bridge':('import bridge; bridge.restore()',['bridge.py']),
          'restore-router':('transition.guard(); transition.restore(transition.json.loads((transition.STATE/"baseline.json").read_text()))',[])}
 
 
-def bundle(step):
+def bundle(step, manifest=None):
     call, extra = STEPS[step]
     files = {f:(SRC/f).read_bytes() for f in ['gateway.py','transition.py',*extra]}
     files['apply.py'] = ('import sys, pathlib\nsys.path.insert(0,str(pathlib.Path(__file__).parent))\n'
                          'import transition\n'+call+'\n').encode()
     # Reuse the approved administrator protocol without changing the installed gate or sudoers.
     source = (ROOT/'deploy-gate/nginx-health/register.py').read_text()
+    if step=='release':
+        files['manifest.json']=manifest or (STATE/'manifest.json').read_bytes()
+        source=runpy.run_path(str(SRC/'registration.py'))['adapt'](source,files['manifest.json'])
     marker = "FILES = ('apply.py', 'health.inc', 'hs-nginx-watch.py', 'watch.py')"
     if source.count(marker)!=1:
         raise RuntimeError('review registration template')
@@ -39,7 +48,10 @@ def bundle(step):
 def main():
     if len(sys.argv)<3 or sys.argv[2] not in STEPS:
         raise SystemExit('Usage --bundle STEP, --digest STEP or --apply STEP SHA256')
-    data=bundle(sys.argv[2])
+    manifest=None
+    if sys.argv[2]=='release' and sys.argv[1]=='--bundle' and len(sys.argv)==4:
+        manifest=Path(sys.argv[3]).read_bytes()
+    data=bundle(sys.argv[2],manifest)
     digest=hashlib.sha256(data).hexdigest()
     if sys.argv[1]=='--bundle':
         sys.stdout.buffer.write(data)
@@ -57,9 +69,26 @@ def main():
             or git('rev-parse','HEAD')!=git('rev-parse','origin/main')
             or git('rev-parse','HEAD')!=git('ls-remote','origin','refs/heads/main').split()[0]):
         raise SystemExit('staging checkout mismatch')
-    for command in (['nginx-test'],['identity-retire',digest],['nginx-test']):
-        sp.run(['ssh','-T','-o','BatchMode=yes','hihing-prod-deploy',*command],
-               stdin=sp.DEVNULL,check=True)
+    def gate(*args,source=sp.DEVNULL):
+        sp.run(['ssh','-T','-o','BatchMode=yes','hihing-prod-deploy',*args],stdin=source,check=True)
+    gate('nginx-test')
+    if sys.argv[2]=='release':
+        spec=json.loads((STATE/'manifest.json').read_bytes())
+        root=Path.home()/'hihing-platform-api'
+        def check(*args):
+            return sp.check_output(['git','-C',root,*args],text=True).strip()
+        if (check('status','--porcelain') or check('branch','--show-current')!='master'
+                or any(check('rev-parse',k)!=spec['revision'] for k in ('HEAD','master','origin/master'))
+                or check('ls-remote','origin','refs/heads/master').split()[0]!=spec['revision']):
+            raise SystemExit('platform revision mismatch')
+        with (STATE/(spec['revision']+'.tar.gz')).open('rb') as archive:
+            if hashlib.file_digest(archive,'sha256').hexdigest()!=spec['sha256']:
+                raise SystemExit('image changed')
+            archive.seek(0)
+            gate('identity-retire',digest,source=archive)
+    else:
+        gate('identity-retire',digest)
+    gate('nginx-test')
 
 
 if __name__=='__main__':
