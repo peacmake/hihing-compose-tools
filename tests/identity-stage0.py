@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp:
     approval = root / 'pilot.once'
     approval.write_text(pin)
     script = repo / 'deploy-gate/hihing-deploy-gate'
-    for name, body in dict(sudo='echo "$@"', logger=':', ssh='exit 91').items():
+    for name, body in dict(sudo='printf "%s" "$*"', logger=':', ssh='exit 91').items():
         f = root / name
         f.write_text('#!/bin/sh\n' + body + '\n')
         f.chmod(0o755)

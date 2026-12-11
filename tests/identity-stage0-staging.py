@@ -23,6 +23,7 @@ cfg.update(key_password='synthetic-test-only', pilot_phone='01000000000', key_gi
            nginx_image=g['healthy'](g['JAVA'] + '-router')['Image'])
 back, front, out = (token + '-' + suffix for suffix in ('crypto', 'front', 'no-egress'))
 launch = g['launch']
+services = g['ROLES']
 
 
 def isolated(name, image, nets, probe, options, cmd, env, pin):
@@ -35,17 +36,18 @@ def isolated(name, image, nets, probe, options, cmd, env, pin):
             env.update(HIHING_IDENTITY_BRIDGE_PROFILE='staging', NODE_ENV='development',
                        DEV_SITE_URL='https://mobile-ok-fixture.invalid')
         options = ['--mount', 'type=volume,src=' + volume + ',dst=/synthetic,readonly']
-        nets = ['name=' + n + ',alias=' + name if n == back else n for n in nets]
+    else:
+        nets = [n.replace('alias=' + token + '-', 'alias=') for n in nets]
     check('market.hihing.co.kr' not in str(env), 'live site')
-    actual = token + '-' + name
-    launch(actual, image, nets, probe, ['--label', label, *options], cmd, env, pin)
-    obj = g['healthy'](actual)
+    check(name.startswith(token + '-'), 'test namespace')
+    launch(name, image, nets, probe, ['--label', label, *options], cmd, env, pin)
+    obj = g['healthy'](name)
     check(not obj['HostConfig']['PortBindings'] and set(obj['NetworkSettings']['Networks']) <= {back, front, out},
           'isolation')
 
 
 def verify(role, *_):
-    svc = g['ROLES'][role]
+    svc = services[role]
     router = token + '-' + svc + '-router'
     for _ in range(4):
         reply = json.loads(docker('exec', router, 'curl', '-fsS', '--max-time', '3', 'http://localhost:8080/health'))
@@ -71,7 +73,7 @@ with tempfile.TemporaryDirectory() as tmp:
               and service['environment']['MOBILE_OK_NEW_ROUTE'] == 'market'
               and service['volumes'][0]['read_only'], 'overlay')
     print('PASS Platform x4 overlay fixture preserves network and defaults to market', flush=True)
-    g.update(ROOT=root, BACK=back, FRONT=front, OUT=out, launch=isolated, verify=verify,
+    g.update(ROLES={role: token + '-' + s for role, s in services.items()}, ROOT=root, BACK=back, FRONT=front, OUT=out, launch=isolated, verify=verify,
              trusted=lambda path: path.read_bytes(), load_image=lambda *args: None)
     try:
         for net in (back, front, out):
