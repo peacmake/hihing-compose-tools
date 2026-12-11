@@ -146,7 +146,7 @@ def main():
     os.umask(0o077)
     require(Path.home() == HOME and Path(__file__).resolve().parent.parent == TOOLS
             and (HOME / '.hihing-deploy-profile').read_text().strip() == 'hs', 'staging only')
-    require(sys.argv[1:] in ([], ['--package'], ['--check']), 'usage: prepare-identity-stage0 [--package|--check]')
+    require(sys.argv[1:] in ([], ['--package'], ['--check'], ['--package-2'], ['--check-2']), 'invalid action')
     with (STATE / 'deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         meta, live = snapshot()
@@ -155,11 +155,13 @@ def main():
             return
         base = STATE / 'releases'
         name = '-'.join([meta['release']] + [x[:12] for x in meta['source'].values()])
-        target = base / name
-        if sys.argv[1] == '--check':
+        relay = sys.argv[1].endswith('-2')
+        target = base / (name + ('-relay' if relay else ''))
+        manifest = dict(meta, java_relay=True) if relay else meta
+        if sys.argv[1] in ('--check', '--check-2'):
             pinned = json.loads((target / 'manifest.json').read_text())
             files = pinned.pop('files')
-            require(meta == pinned, 'candidate drift')
+            require(manifest == pinned, 'candidate drift')
             for role in meta['images']:
                 path = target / (role + '.tar.gz')
                 require(path.stat().st_size == files[role]['bytes']
@@ -173,10 +175,13 @@ def main():
         try:
             test = PLATFORM / 'services' / JAVA / 'test/run-parallel-staging.sh'
             sp.run(['bash', test], check=True, timeout=180, env=dict(os.environ, ROLLING_CHECK='0'))
+            if relay:
+                sp.run([sys.executable, '-u', TOOLS / 'tests/identity-stage0-staging.py', '--phase2'],
+                       check=True, timeout=420)
             files = {role: export_image(image, work / (role + '.tar.gz'))
                      for role, image in meta['images'].items()}
             require(snapshot() == (meta, live), 'source, route or live containers changed while packaging')
-            (work / 'manifest.json').write_text(json.dumps(dict(meta, files=files), indent=2) + '\n')
+            (work / 'manifest.json').write_text(json.dumps(dict(manifest, files=files), indent=2) + '\n')
             work.rename(target)
             print('PASS staging-only candidate', target)
             print(read('sha256sum', target / 'manifest.json'))

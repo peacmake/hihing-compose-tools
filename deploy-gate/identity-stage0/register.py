@@ -93,7 +93,7 @@ def provision(files, market_id, router_id, digest):
             and ROOT.parent.stat().st_uid == 0 and not ROOT.parent.stat().st_mode & 0o022), 'parent')
     require(hashlib.sha256(files['manifest.json']).hexdigest() == digest, 'manifest')
     manifest = json.loads(files['manifest.json'])
-    require(manifest['route'] == 'market' and manifest['stage'] == 0, 'initial stage')
+    require(manifest['route'] == 'market' and manifest['stage'] == 0 and not manifest.get('java_relay'), 'initial stage')
     for role in ('java', 'bridge'):
         require(re.fullmatch('sha256:[a-f0-9]{64}', manifest['files'][role]['config']), 'unverified image')
     sp.run(['/usr/bin/bash', '-n'], input=files['hihing-deploy-gate'], check=True)

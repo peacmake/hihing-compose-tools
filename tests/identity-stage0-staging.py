@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Rehearse the launcher with synthetic inputs only, even the egress stand-in is internal."""
 import json
+import os
+import re
 from pathlib import Path
 import runpy
 import secrets
 import tempfile
+import sys
+import time
 
 home = Path.home()
 if home != Path('/home/hsmaster') or (home / '.hihing-deploy-profile').read_text().strip() != 'hs':
@@ -24,6 +28,10 @@ cfg.update(key_password='synthetic-test-only', pilot_phone='01000000000', key_gi
 back, front, out = (token + '-' + suffix for suffix in ('crypto', 'front', 'no-egress'))
 launch = g['launch']
 services = g['ROLES']
+tests = Path(__file__).resolve().parent
+platform = home / 'hihing-platform-api'
+relay_test = sys.argv[1:] == ['--phase2']
+check(relay_test or not sys.argv[1:], 'invalid fixture arguments')
 
 
 def isolated(name, image, nets, probe, options, cmd, env, pin):
@@ -36,6 +44,10 @@ def isolated(name, image, nets, probe, options, cmd, env, pin):
             env.update(HIHING_IDENTITY_BRIDGE_PROFILE='staging', NODE_ENV='development',
                        DEV_SITE_URL='https://mobile-ok-fixture.invalid')
         options = ['--mount', 'type=volume,src=' + volume + ',dst=/synthetic,readonly', *options[4:]]
+        if env.get('MOBILE_OK_CRYPTO_ONLY') == '0':
+            check(relay_test and image == images['java'], 'relay fixture')
+            options.extend(['--entrypoint=java', '-v', str(root / 'classes') + ':/fixture:ro'])
+            cmd = ['-cp','build/classes:build/deps/*:/fixture','com.hihing.mobileok.Stage2Fixture']
     else:
         nets = [n.replace('alias=' + token + '-', 'alias=') for n in nets]
     check('market.hihing.co.kr' not in str(env), 'live site')
@@ -53,6 +65,72 @@ def verify(role, *_):
         reply = json.loads(docker('exec', router, 'curl', '-fsS', '--max-time', '3', 'http://localhost:8080/health'))
         check(reply['service'] == svc, 'proxy target')
     print('PASS', svc, 'two healthy workers, nginx proxy, no published ports', flush=True)
+
+
+def isolated_egress(name, _):
+    check(set(g['healthy'](name)['NetworkSettings']['Networks']) == {out, back}
+          and inspect('network', out)['Internal'], 'fixture egress isolation')
+
+
+def prepare_fixture():
+    revision = docker('image','inspect','-f','{{index .Config.Labels "org.opencontainers.image.revision"}}',images['java'])
+    check(re.fullmatch('[0-9a-f]{40}',revision), 'Java revision')
+    compiler = 'hihing-user-identity-verify:staging-' + revision[:12]
+    check(inspect('image', compiler)['Config']['Labels']['org.opencontainers.image.revision'] == revision, 'compiler')
+    classes = root / 'classes'
+    classes.mkdir()
+    docker('run','--rm','--pull=never','--network','none','--read-only','--tmpfs','/tmp','--cap-drop=ALL',
+           '--user',str(os.getuid())+':'+str(os.getgid()),'-v',str(classes)+':/classes',
+           '-v',str(tests / 'Stage2Fixture.java')+':/Stage2Fixture.java:ro','--entrypoint','javac',compiler,
+           '--release','21','-cp','build/classes:build/deps/*','-d','/classes','/Stage2Fixture.java')
+    for path in [classes,*classes.rglob('*')]:
+        path.chmod(0o755 if path.is_dir() else 0o644)
+
+
+def exercise_relay(meta, pin):
+    release = (platform / '.nest-release').read_text().strip()
+    check(re.fullmatch('[0-9]+-[0-9]+', release), 'Platform release')
+    fixture = root / 'checks'
+    fixture.mkdir()
+    script = (platform / 'services/hihing-user-identity/test/rehearse.cjs').read_text()
+    check(script.count(",isAdult:'Y'") == 2, 'optional field fixture')
+    (fixture / 'rehearse.cjs').write_text(script.replace(",isAdult:'Y'",''))
+    (fixture / 'parallel.cjs').write_bytes((tests / 'identity-stage1.cjs').read_bytes())
+    (root / 'pilot-secret').write_text(cfg['bridge_secret'])
+    (root / 'pilot-secret').chmod(0o600)
+    (root / 'stage2.once').write_text(pin)
+    runner = docker('run','-d','--pull=never','--label',label,'--network','name='+front,
+                    '--network','name='+out+',alias=mobile-ok-fixture','--read-only','--tmpfs','/tmp:rw,nosuid,nodev,size=64m',
+                    '--cap-drop=ALL','--security-opt=no-new-privileges','--user',str(os.getuid())+':'+str(os.getgid()),
+                    '-e','TEST_JAVA_RELAY=1','-v',str(fixture)+':/checks:ro','-v',str(root / 'pilot-secret')+':/run/pilot-secret:ro',
+                    '-v',volume+':/synthetic:ro','-v',str(platform / '.nest-releases' / release)+':/platform/release:ro',
+                    '-v',str(platform / 'node_modules')+':/platform/node_modules:ro','--entrypoint','sh',images['bridge'],
+                    '-ec','mkdir /tmp/check; cp /synthetic/synthetic.* /tmp/check/; exec node /checks/rehearse.cjs /platform/release /app /tmp/check parallel')
+    for target in ('2','1'):
+        for _ in range(120):
+            if 'READY stage ' + target in docker('logs',runner):
+                break
+            check(inspect('container',runner)['State']['Running'], 'fixture exited before phase '+target)
+            time.sleep(.25)
+        else:
+            raise SystemExit('STOP fixture timeout')
+        if target == '2':
+            g['stage_two'](cfg,meta,pin)
+        else:
+            g['restore_one']()
+        check(g['phase']() == target, 'phase transition')
+        for i in ('1','2'):
+            n = g['ROLES']['bridge'] + '-' + i
+            g['verify_phase'](n,g['healthy'](n))
+        docker('exec',runner,'touch','/tmp/stage-'+target)
+    check(docker('wait',runner) == '0' and 'PASS existing and pending' in docker('logs',runner), 'transaction counts')
+    logs = '\n'.join(docker('logs', g['ROLES']['bridge']+'-'+i, stderr=g['sp'].STDOUT) for i in ('1','2'))
+    check(not re.search('01000000000|fixture-ci|fixture-di|합성데이터|19990101|unavailable|mismatch',logs), 'privacy or outage')
+    for item, count in [('stage1 token-requests ok',3), ('stage1 sms accepted',3), ('stage1 results ok',3),
+                        ('stage2 create ok',3), ('stage2 auth accepted',3), ('stage2 resend accepted',3),
+                        ('stage2 verify rejected',3), ('stage2 verify ok',3)]:
+        check(logs.count('Mobile-OK ' + item) == count, 'incorrect event count ' + item)
+    print('PASS 1 -> 2 -> 1, 3 stage 1 and 3 stage 2, one legacy, in-flight issued and SMS pending, no duplicates or fixture identifiers')
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -94,6 +172,7 @@ with tempfile.TemporaryDirectory() as tmp:
         route.write_text('bridge\n')
         phase = root / 'phase/stage'
         phase.parent.mkdir(mode=0o755)
+        phase.parent.chmod(0o755)
         phase.write_text('0\n')
         phase.chmod(0o644)
         g.update(phase_path=lambda: phase, trusted=lambda p, *_: p.read_bytes())
@@ -105,7 +184,7 @@ with tempfile.TemporaryDirectory() as tmp:
         original = slots()
         meta = dict(images=images)
         candidate = dict(meta, bridge_phase_file=True)
-        def inject(_):
+        def inject(*_):
             raise RuntimeError('synthetic post-stop failure')
         g['networks'] = inject
         try:
@@ -133,6 +212,26 @@ with tempfile.TemporaryDirectory() as tmp:
                 g['verify_phase'](name, g['healthy'](name))
             check(slots() == after, 'unexpected replacement')
         print('PASS pilot stage 1 and restore 0 on both live replicas, no restarts', flush=True)
+        if relay_test:
+            prepare_fixture()
+            g.update(check_egress=isolated_egress)
+            g['publish'](phase, '1\n')
+            (root / 'next.json').write_text('relay')
+            relay = dict(candidate, java_relay=True)
+            java_before = [g['healthy'](g['ROLES']['java']+'-'+i)['Id'] for i in ('1','2','router')]
+            g['networks'] = inject
+            try:
+                g['rotate'](cfg,candidate,token+'-new',relay,token+'-relay',route='bridge')
+                raise AssertionError('unexpected relay promotion')
+            except RuntimeError as err:
+                check(str(err) == 'synthetic post-stop failure', 'wrong failure')
+            check(slots()==after and g['phase']()=='1' and java_before==
+                  [g['healthy'](g['ROLES']['java']+'-'+i)['Id'] for i in ('1','2','router')], 'phase 1 fleet recovery')
+            print('PASS all four prior workers restored at stage 1 following injected post-stop failure', flush=True)
+            g['networks'] = lambda *_: None
+            g['rotate'](cfg,candidate,token+'-new',relay,token+'-relay',route='bridge')
+            check(g['phase']()=='1' and slots()[2]==after[2] and (root/'approved.json').read_text()=='relay', 'relay readiness')
+            exercise_relay(relay,token+'-relay')
     finally:
         ids = docker('ps', '-aq', '--no-trunc', '--filter', 'label=' + label).splitlines()
         if ids:

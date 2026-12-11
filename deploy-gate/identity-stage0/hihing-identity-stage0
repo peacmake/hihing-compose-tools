@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 import subprocess as sp
 import sys
@@ -75,23 +76,25 @@ def validate(cfg):
           and type(cfg['key_gid']) is int and cfg['key_gid'] > 0, 'registered key')
 
 
-def environment(role, cfg):
+def environment(role, cfg, relay=False):
     env = {'MOBILE_OK_KEY_FILE': '/run/identity/key.dat', 'MOBILE_OK_KEY_PASSWORD': cfg['key_password'],
            'MOBILE_OK_CRYPTO_SECRET': cfg['crypto_secret']}
     if role == 'java':
         return dict(env, MOBILE_OK_PROVIDER_ENV='production', MOBILE_OK_SITE_URL=SITE,
-                    MOBILE_OK_CRYPTO_ONLY='1', MOBILE_OK_INTERNAL_RELAY_SECRET=cfg['relay_secret'])
+                    MOBILE_OK_CRYPTO_ONLY='0' if relay else '1', MOBILE_OK_INTERNAL_RELAY_SECRET=cfg['relay_secret'])
+    if relay:
+        env['MOBILE_OK_INTERNAL_RELAY_SECRET'] = cfg['relay_secret']
     return dict(env, NODE_ENV='production', HIHING_IDENTITY_BRIDGE_PROFILE='production',
                 PROD_SITE_URL=SITE, MOBILE_OK_MARKET_STAGE='0', MOBILE_OK_PILOT_PHONES=cfg['pilot_phone'],
                 MOBILE_OK_INTERNAL_RELAY_URL='http://' + JAVA + ':8080',
                 MOBILE_OK_BRIDGE_SECRET=cfg['bridge_secret'], MOBILE_OK_ROUTE_SECRET=cfg['route_secret'])
 
 
-def networks(cfg):
+def networks(cfg, relay=False):
     workers = {s + '-' + i for s in ROLES.values() for i in ('1', '2')}
     for name, allowed in [(BACK, workers | {JAVA + '-router', BRIDGE + '-router'}),
                           (FRONT, set(PLATFORMS) | {BRIDGE + '-router'}),
-                          (OUT, {BRIDGE + '-1', BRIDGE + '-2'})]:
+                          (OUT, workers if relay else {BRIDGE + '-1', BRIDGE + '-2'})]:
         net = inspect('network', name)
         check(net['Driver'] == 'bridge' and net['Internal'] == (name != OUT)
               and all(c['Name'] in allowed for c in (net['Containers'] or {}).values()), name)
@@ -167,7 +170,7 @@ def phase_path():
 
 def phase():
     value = trusted(phase_path(), 0o644)
-    check(value in (b'0\n', b'1\n'), 'invalid pilot phase')
+    check(value in (b'0\n', b'1\n', b'2\n'), 'invalid pilot phase')
     return value.decode().strip()
 
 
@@ -182,6 +185,7 @@ def verify_phase(name, obj):
 
 def verify(role, cfg, meta, pin):
     service = ROLES[role]
+    relay = meta.get('java_relay') is True
     baseline = ROOT / 'initial.json'
     stable = hashlib.sha256(trusted(baseline, 0o600)).hexdigest() if baseline.exists() else pin
     for slot in ('1', '2', 'router'):
@@ -189,10 +193,12 @@ def verify(role, cfg, meta, pin):
         obj = healthy(name)
         router = slot == 'router'
         expected = cfg['nginx_image'] if router else runtime_id(meta, role)
-        label = stable if role == 'java' or router else pin
+        label = stable if router or (role == 'java' and not relay) else pin
         check(obj['Image'] == expected and obj['Config']['Labels']['kr.co.hihing.stage0'] == label
               and not obj['HostConfig']['PortBindings'] and obj['HostConfig']['ReadonlyRootfs'], name)
         nets = {BACK} if role == 'java' else ({FRONT, BACK} if router else {BACK, OUT})
+        if relay and role == 'java' and not router:
+            nets.add(OUT)
         check(set(obj['NetworkSettings']['Networks']) == nets, 'unexpected network ' + name)
         if router:
             net = BACK if role == 'java' else FRONT
@@ -201,7 +207,9 @@ def verify(role, cfg, meta, pin):
             check(json.loads(result)['service'] == service, 'wrong upstream')
         else:
             env = dict(v.split('=', 1) for v in obj['Config']['Env'])
-            check(environment(role, cfg).items() <= env.items(), 'credentials or phase drift')
+            check(environment(role, cfg, relay).items() <= env.items(), 'credentials or phase drift')
+            if role == 'bridge' and not relay:
+                check('MOBILE_OK_INTERNAL_RELAY_SECRET' not in env, 'unexpected relay credential')
             if role == 'bridge' and meta.get('bridge_phase_file') is True:
                 check(env.get('MOBILE_OK_BRIDGE_PHASE_FILE') == '1', 'phase control absent')
                 verify_phase(name, obj)
@@ -226,12 +234,13 @@ def worker(name, role, cfg, meta, pin):
     probe = ("bash -ec 'exec 3<>/dev/tcp/127.0.0.1/8080; printf \"GET /health HTTP/1.0\\r\\n\\r\\n\" >&3; head -1 <&3 | grep -q \" 200 \"'"
              if role == 'java' else """node -e "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" """)
     opts = ['--group-add', str(cfg['key_gid']), '--mount', 'type=bind,src=' + str(ROOT / 'key.dat') + ',dst=/run/identity/key.dat,readonly']
-    env = environment(role, cfg)
+    relay = meta.get('java_relay') is True
+    env = environment(role, cfg, relay)
     if role == 'bridge' and meta.get('bridge_phase_file') is True:
-        check(phase() == '0', 'new workers must start at stage 0')
+        check(phase() == ('1' if relay else '0'), 'unexpected starting phase')
         opts.extend(['--mount', 'type=bind,src=' + str(ROOT / 'phase') + ',dst=/run/identity-phase,readonly'])
         env['MOBILE_OK_BRIDGE_PHASE_FILE'] = '1'
-    launch(name, runtime_id(meta, role), [BACK] if role == 'java' else [BACK, OUT],
+    launch(name, runtime_id(meta, role), [BACK] if role == 'java' and not relay else [BACK, OUT],
            probe, opts, [], env, pin)
 
 
@@ -249,8 +258,8 @@ def router(role, service, cfg, meta, pin):
     verify(role, cfg, meta, pin)
 
 
-def refresh_bridge():
-    service = ROLES['bridge']
+def refresh_router(role):
+    service = ROLES[role]
     name = service + '-router'
     for slot in ('1', '2'):
         upstream = service + '-' + slot
@@ -282,27 +291,68 @@ def check_update(meta, candidate):
           and re.fullmatch('sha256:' + SHA, candidate['images']['bridge']), 'Bridge-only update')
 
 
+def check_egress(name, cfg):
+    # No authentication request. Compare the registered DNS and the actual outbound address.
+    check(set(socket.gethostbyname_ex('market.hihing.co.kr')[2]) == {cfg['approved_egress_ipv4']}, 'registered DNS')
+    ip = docker('exec', name, 'curl', '-4fsS', '--noproxy', '*', '--max-time', '8', 'https://checkip.amazonaws.com/')
+    check(ip == cfg['approved_egress_ipv4'], 'Java egress address')
+    host = 'cert-dir.mobile-ok.com'
+    docker('exec', name, 'timeout', '8', 'openssl', 's_client', '-brief', '-connect', host + ':443',
+           '-servername', host, '-verify_hostname', host, '-verify_return_error', '-CApath', '/etc/ssl/certs',
+           stdin=sp.DEVNULL, stderr=sp.DEVNULL)
+    print('PASS', name, 'registered DNS, egress and vendor TLS', flush=True)
+
+
+def relay_probe():
+    # Main rejects the empty verification body before any provider call.
+    for i in ('1', '2'):
+        docker('exec', ROLES['bridge'] + '-' + i, 'node', '-e', """
+        const env=process.env;
+        (async()=>{
+          for(const endpoint of [process.argv[1],env.MOBILE_OK_INTERNAL_RELAY_URL]){
+            for(const [secret,status] of [[env.MOBILE_OK_CRYPTO_SECRET,401],[env.MOBILE_OK_INTERNAL_RELAY_SECRET,400]]){
+              const r=await fetch(endpoint+'/api/identity-verification/verify',{
+                method:'POST',signal:AbortSignal.timeout(3500),redirect:'error',
+                headers:{authorization:'Bearer '+secret,'content-type':'application/json'},body:'{}'});
+              if(r.status!==status) process.exit(1);
+            }
+          }
+        })().catch(()=>process.exit(2))""", 'http://' + ROLES['java'] + '-' + i + ':8080')
+    print('PASS Java relay both workers and private router, separate credentials, no vendor request', flush=True)
+
+
 def rotate(cfg, meta, pin, candidate, target, *, route='market'):
-    names = [ROLES['bridge'] + '-' + i for i in ('1', '2')]
+    relay = candidate.get('java_relay') is True
+    roles = ('java','bridge') if relay else ('bridge',)
+    names = {ROLES[role] + '-' + i:role for role in roles for i in ('1','2')}
     old = {n: healthy(n)['Id'] for n in names}
     occupied = set(docker('ps', '-a', '--format', '{{.Names}}').splitlines())
     check(all(n + suffix not in occupied for n in names for suffix in ('-previous', '-next')), 'occupied slot')
     moved, promoted = [], []
     try:
-        for n in names:
-            worker(n + '-next', 'bridge', cfg, candidate, target)
+        for n, role in names.items():
+            worker(n + '-next', role, cfg, candidate, target)
+            if role == 'java':
+                check_egress(n + '-next', cfg)
         for n in names:
             docker('rename', old[n], n + '-previous')
             moved.append(n)
             docker('rename', n + '-next', n)
             promoted.append(n)
-        refresh_bridge()
-        verify('bridge', cfg, candidate, target)
+        for role in roles:
+            refresh_router(role)
+            verify(role, cfg, candidate, target)
+        if relay:
+            relay_probe()
         platforms(cfg, candidate)
         for n in names:
             docker('stop', old[n])
-        networks(cfg)
-        verify('bridge', cfg, candidate, target)
+        networks(cfg, relay)
+        for role in roles:
+            verify(role, cfg, candidate, target)
+        if relay:
+            check(phase() == '1', 'stage 1 must remain active')
+            relay_probe()
         platforms(cfg, candidate)
         legacy_market(cfg)
         check(trusted(ROUTE).decode().strip() == route, 'route drift')
@@ -319,13 +369,15 @@ def rotate(cfg, meta, pin, candidate, target, *, route='market'):
                 if all(inspect('container', n)['State']['Health']['Status'] == 'healthy' for n in names):
                     break
                 time.sleep(1)
-            refresh_bridge()
+            for role in roles:
+                refresh_router(role)
         for n in names:
             ids = docker('ps', '-aq', '--no-trunc', '--filter', 'name=^/' + n + '-next$',
                          '--filter', 'label=kr.co.hihing.stage0=' + target).splitlines()
             if len(ids) == 1:
                 docker('rm', '-f', ids[0])
-        verify('bridge', cfg, meta, pin)
+        for role in roles:
+            verify(role, cfg, meta, pin)
         raise
     for ident in old.values():
         docker('rm', ident)
@@ -367,20 +419,52 @@ def stage_one(cfg, meta, pin):
         raise
 
 
+def stage_two(cfg, meta, pin):
+    ticket = ROOT / 'stage2.once'
+    check(meta.get('java_relay') is True and meta.get('bridge_phase_file') is True
+          and phase() == '1' and trusted(ROUTE).strip() == b'bridge'
+          and trusted(ticket, 0o600).decode().strip() == pin, 'stage 2 approval')
+    for slot in ('1','2'):
+        check_egress(ROLES['java'] + '-' + slot, cfg)
+    relay_probe()
+    ticket.unlink()
+    try:
+        publish(phase_path(), '2\n')
+        verify('bridge', cfg, meta, pin)
+        platforms(cfg, meta)
+        check(phase() == '2' and trusted(ROUTE).strip() == b'bridge', 'stage 2 activation')
+    except BaseException:
+        publish(phase_path(), '1\n')
+        raise
+
+
+def restore_one():
+    check(phase() == '2' and trusted(ROUTE).strip() == b'bridge', 'active stage 2 required')
+    publish(phase_path(), '1\n')
+    (ROOT / 'stage2.once').unlink(missing_ok=True)
+    print('PASS restore-1 stage=1 existing tokens retain their original stage')
+
+
 def run(args):
-    check(args in (['status'], ['rollback'], ['restore-0']) or (len(args) == 2
-          and args[0] in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot', 'prepare-1', 'stage-1')
+    check(args in (['status'], ['rollback'], ['restore-0'], ['restore-1']) or (len(args) == 2
+          and args[0] in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot',
+                          'prepare-1', 'stage-1', 'prepare-2', 'stage-2')
           and re.fullmatch(SHA, args[1])), 'invalid command')
     for folder in (ROOT, ROUTE.parent):
         st = folder.lstat()
         check(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022, 'unsafe directory')
+    if args == ['restore-1']:
+        restore_one()
+        return
     if args == ['restore-0']:
         publish(phase_path(), '0\n')
+        (ROOT / 'stage2.once').unlink(missing_ok=True)
         (ROOT / 'stage1.once').unlink(missing_ok=True)
         print('PASS restore-0 stage=0 existing tokens retain their original stage')
         return
     if args == ['rollback']:
         publish(ROUTE, 'market\n')
+        (ROOT / 'stage2.once').unlink(missing_ok=True)
         (ROOT / 'pilot.once').unlink(missing_ok=True)
         (ROOT / 'stage1.once').unlink(missing_ok=True)
         if (ROOT / 'phase').exists():
@@ -389,7 +473,8 @@ def run(args):
         return
     manifest = trusted(ROOT / 'approved.json', 0o600)
     pin = hashlib.sha256(manifest).hexdigest()
-    prepare = args[0] == 'prepare-1'
+    prepare = args[0] in ('prepare-1', 'prepare-2')
+    second = args[0] in ('prepare-2', 'stage-2')
     upgrade = args[0] == 'upgrade-bridge' or prepare
     check(args == ['status'] or upgrade or args[1] == pin, 'approved digest')
     meta = json.loads(manifest)
@@ -399,14 +484,19 @@ def run(args):
     validate(cfg)
     check(trusted(ROOT / 'key.dat', 0o640) and (ROOT / 'key.dat').stat().st_gid == cfg['key_gid'], 'key group')
     route = trusted(ROUTE).decode().strip()
-    if prepare or args[0] == 'stage-1':
+    relay = meta.get('java_relay') is True
+    if second:
+        check(route == 'bridge' and phase() == '1' and meta.get('bridge_phase_file') is True
+              and relay == (args[0] == 'stage-2'), 'active stage 1 and matching relay required')
+    elif prepare or args[0] == 'stage-1':
         check(route == 'bridge' and phase() == '0', 'active stage 0 pilot required')
     else:
         check(route == 'market' or (args == ['status'] and route == 'bridge'), 'route must be market')
     if meta.get('bridge_phase_file') is True:
-        check(phase() == '0' or (args == ['status'] and route == 'bridge'), 'unexpected active stage')
+        check(phase() == '0' or second or (args == ['status'] and route == 'bridge'
+              and (phase() == '1' or relay)), 'unexpected active stage')
     market = legacy_market(cfg)
-    networks(cfg)
+    networks(cfg, relay)
     if args[0] == 'preflight':
         for role in ROLES:
             runtime_id(meta, role)
@@ -432,7 +522,12 @@ def run(args):
                 check(hashlib.sha256(data).hexdigest() == args[1], 'unapproved upgrade')
                 candidate = json.loads(data)
                 check_update(meta, candidate)
-                if prepare:
+                check(not relay and (candidate.get('java_relay') is True) == second, 'relay upgrade scope')
+                if second:
+                    check(candidate.get('bridge_phase_file') is True and phase() == '1'
+                          and trusted(ROOT / 'stage2.once', 0o600).decode().strip() == args[1],
+                          'approved stage 1 compatibility upgrade required')
+                elif prepare:
                     # Keep the active pilot on 0 with the same sealing key and Java workers.
                     check(candidate.get('bridge_phase_file') is True and phase() == '0'
                           and trusted(ROOT / 'stage1.once', 0o600).decode().strip() == args[1],
@@ -451,6 +546,8 @@ def run(args):
         publish(ROUTE, 'bridge\n')
     if args[0] == 'stage-1':
         stage_one(cfg, meta, pin)
+    if args[0] == 'stage-2':
+        stage_two(cfg, meta, pin)
     print('PASS', args[0], pin, 'route=' + ROUTE.read_text().strip(),
           'stage=' + (phase() if meta.get('bridge_phase_file') is True else '0'))
 

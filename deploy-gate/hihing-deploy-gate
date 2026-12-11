@@ -70,8 +70,8 @@ done
 
 case "${verb}" in
   identity-stage0)
-    if [[ "${CMD}" =~ ^identity-stage0\ (status|rollback|restore-0)$ ||
-          "${CMD}" =~ ^identity-stage0\ (preflight|install-java|install-bridge|upgrade-bridge|prepare-1|stage-1|pilot)\ [a-f0-9]{64}$ ]]; then
+    if [[ "${CMD}" =~ ^identity-stage0\ (status|rollback|restore-0|restore-1)$ ||
+          "${CMD}" =~ ^identity-stage0\ (preflight|install-java|install-bridge|upgrade-bridge|prepare-1|stage-1|prepare-2|stage-2|pilot)\ [a-f0-9]{64}$ ]]; then
       log "${CMD}"
       exec sudo -n /usr/local/sbin/hihing-identity-stage0 "${args[@]:1}"
     fi

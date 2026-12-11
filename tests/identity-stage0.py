@@ -73,14 +73,17 @@ with tempfile.TemporaryDirectory() as tmp:
         f.chmod(0o755)
     env = dict(PATH=tmp + ':/usr/bin:/bin', SSH_CLIENT='127.0.0.1 0 22')
     for command in ['status', 'rollback', 'restore-0', 'prepare-1 ' + pin, 'stage-1 ' + pin, 'stage-1', 'stage-2 ' + pin,
+                    'prepare-2 ' + pin, 'restore-1', 'restore-1 ' + pin, 'stage-2', 'stage-2 ' + pin + ' extra',
+                    'prepare-2', 'stage-3 ' + pin, 'prepare-2 ' + pin + ';id',
                     'restore-0 ' + pin, 'stage-1 ' + pin + ' extra', 'preflight ' + pin, 'install-java ' + pin, 'install-bridge ' + pin,
                     'upgrade-bridge ' + pin, 'upgrade-bridge', 'upgrade-java ' + pin, 'upgrade-bridge ' + pin + ' extra',
                     'pilot ' + pin, 'pilot', 'install-market ' + pin, 'install-java bad', 'status extra',
                     'install-java ' + pin + ';id', 'rollback\nid', 'pilot ' + pin + ' extra', 'restart platform']:
         result = sp.run(['bash', script], env=dict(env, SSH_ORIGINAL_COMMAND='identity-stage0 ' + command),
                         capture_output=True, text=True)
-        if command.split()[0] in ('status', 'rollback', 'restore-0') and len(command.split()) == 1 or command in [
-                verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot', 'prepare-1', 'stage-1')]:
+        if command.split()[0] in ('status', 'rollback', 'restore-0', 'restore-1') and len(command.split()) == 1 or command in [
+                verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot',
+                                             'prepare-1', 'stage-1', 'prepare-2', 'stage-2')]:
             assert result.stdout.strip() == '-n /usr/local/sbin/hihing-identity-stage0 ' + command
         else:
             assert result.returncode == 126 and not result.stdout
@@ -153,6 +156,32 @@ with tempfile.TemporaryDirectory() as tmp:
                 g['run'](['rollback'])
                 assert not ticket.exists() and route.read_text() == 'market\n'
                 print('PASS stage 1 scoped approval, failed activation rollback and independent restore-0')
+                ticket = root / 'stage2.once'
+                route.write_text('bridge\n')
+                stage.write_text('1\n')
+                reject(g['run'], ['stage-2', active])
+                (root / 'approved.json').write_text(json.dumps(dict(meta, bridge_phase_file=True, java_relay=True)))
+                active = hashlib.sha256((root / 'approved.json').read_bytes()).hexdigest()
+                with patch.dict(g, check_egress=Mock(), relay_probe=Mock()):
+                    reject(g['run'], ['stage-2', active])
+                    ticket.write_text(active)
+                    g['check_egress'].side_effect = SystemExit('wrong IP')
+                    reject(g['run'], ['stage-2', active])
+                    assert stage.read_text() == '1\n' and ticket.exists()
+                    g['check_egress'].side_effect = None
+                    g['platforms'].side_effect = [None, SystemExit('after stage 2 activation')]
+                    reject(g['run'], ['stage-2', active])
+                    assert stage.read_text() == '1\n' and not ticket.exists()
+                    g['platforms'].side_effect = None
+                    ticket.write_text(active)
+                    g['run'](['stage-2', active])
+                    assert stage.read_text() == '2\n' and not ticket.exists()
+                    reject(g['run'], ['stage-2', active])
+                    g['run'](['restore-1'])
+                    assert stage.read_text() == '1\n' and route.read_text() == 'bridge\n'
+                    reject(g['run'], ['stage-2', active])
+                    reject(g['run'], ['restore-1'])
+                    print('PASS stage 2 requires relay, matching egress and one-shot permission, atomic restore-1')
 print('PASS missing approval, stale Platform, one-shot pilot, rollback without Git, Docker or SDK')
 
 prior = dict(stage=0, route='market', release='old', module_sha256=pin, source=dict(platform='stable'),

@@ -25,7 +25,8 @@ module.exports = async ({listen, vendor, marketHttp, instance, Platform, create,
     return [issued, sent];
   };
   const before = await pending();
-  await change('1');
+  const relay = process.env.TEST_JAVA_RELAY === '1';
+  await change(relay ? '2' : '1');
   for (const tx of before) await finish(b, tx);
   const during = await pending();
   await finish(b, await create(a, '0'));
@@ -33,7 +34,7 @@ module.exports = async ({listen, vendor, marketHttp, instance, Platform, create,
   const other = new Platform({});
   await finish(other, await create(other, 'legacy'));
   process.env.MOBILE_OK_PILOT_PHONES = phone;
-  await change('0');
+  await change(relay ? '1' : '0');
   for (const tx of during) await finish(a, tx);
   await finish(a, await create(b, '0'));
   assert.deepEqual(counts, {create:7, auth:7, resend:7, verify:14});
