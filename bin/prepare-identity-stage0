@@ -10,6 +10,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+import tarfile
 
 HOME = Path('/home/hsmaster')
 STATE = HOME / '.local/state/hihing-identity-staging'
@@ -98,13 +99,42 @@ def snapshot():
             'module_sha256': digest, 'images': images}, live
 
 
+def classic_config(path, image):
+    """Pin the config ID used by Docker's classic image store to the approved OCI image."""
+    with tarfile.open(path, 'r:gz') as archive:
+        def blob(desc):
+            digest = desc['digest']
+            require(re.fullmatch(r'sha256:[a-f0-9]{64}', digest), 'descriptor format')
+            data = archive.extractfile('blobs/' + digest.replace(':', '/')).read()
+            require(len(data) == desc['size'] and 'sha256:' + hashlib.sha256(data).hexdigest() == digest,
+                    'archive content does not match descriptor')
+            return data
+        roots = json.load(archive.extractfile('index.json'))['manifests']
+        require(len(roots) == 1 and roots[0]['digest'] == image, 'unexpected image index')
+        linux = [x for x in json.loads(blob(roots[0]))['manifests']
+                 if x.get('platform') == {'architecture': 'amd64', 'os': 'linux'}]
+        require(len(linux) == 1, 'ambiguous runtime image')
+        runtime = json.loads(blob(linux[0]))
+        config = runtime['config']
+        blob(config)
+        manifests = json.load(archive.extractfile('manifest.json'))
+        require(len(manifests) == 1 and not manifests[0].get('RepoTags')
+                and manifests[0]['Config'] == 'blobs/' + config['digest'].replace(':', '/')
+                and manifests[0]['Layers'] == ['blobs/' + d['digest'].replace(':', '/') for d in runtime['layers']],
+                'classic and OCI manifests differ')
+        for layer in runtime['layers']:
+            blob(layer)
+        return config['digest']
+
+
 def export_image(image, path):
     # Immutable image ID only. Never commit/export a running container or synthetic volume.
     with path.open('xb') as out, sp.Popen(['docker', 'image', 'save', image], stdout=sp.PIPE) as save:
         sp.run(['gzip', '-1n'], stdin=save.stdout, stdout=out, check=True)
         require(save.wait() == 0, 'image export')
     sp.run(['gzip', '-t', path], check=True)
-    return {'sha256': read('sha256sum', path).split()[0], 'bytes': path.stat().st_size}
+    return {'sha256': read('sha256sum', path).split()[0], 'bytes': path.stat().st_size,
+            'config': classic_config(path, image)}
 
 
 def main():
@@ -128,7 +158,8 @@ def main():
             for role in meta['images']:
                 path = target / (role + '.tar.gz')
                 require(path.stat().st_size == files[role]['bytes']
-                        and read('sha256sum', path).split()[0] == files[role]['sha256'], role + ' checksum')
+                        and read('sha256sum', path).split()[0] == files[role]['sha256']
+                        and classic_config(path, meta['images'][role]) == files[role]['config'], role + ' checksum')
             print(target)
             return
         require(not target.exists(), 'already packaged, use --check')

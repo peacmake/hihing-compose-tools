@@ -40,6 +40,17 @@ print('PASS production binding, single pilot, key separation and fixed stage')
 meta = dict(files={'java': dict(bytes=3, sha256=hashlib.sha256(b'abc').hexdigest())},
             stage=0, route='market', images={'java': 'sha256:' + pin, 'bridge': 'sha256:' + pin},
             source={'platform': '1' * 40})
+meta['files']['java']['config'] = 'sha256:' + 'c' * 64
+for driver, expected in [('overlay2', 'c'), ('overlayfs', 'a')]:
+    with patch.dict(g, docker=Mock(return_value=driver)):
+        assert g['runtime_id'](meta, 'java') == 'sha256:' + expected * 64
+with patch.dict(g, docker=Mock(return_value='unknown')):
+    reject(g['runtime_id'], meta, 'java')
+with patch.dict(g, healthy=Mock(return_value=dict(Id=pin, Config={'Labels': {'com.docker.compose.service': 'market_backend'}}))):
+    assert g['legacy_market']({'market_id': pin})['Id'] == pin
+    reject(g['legacy_market'], {'market_id': 'b' * 64})
+    g['healthy'].assert_called_with('hihing_market_backend_1')
+print('PASS pinned legacy service and per-store Docker IDs')
 with patch.dict(g, docker=Mock(return_value='')):
     for payload in [b'', b'ab', b'bad', b'abcd']:
         reject(g['load_image'], 'java', meta, io.BytesIO(payload))
@@ -90,7 +101,9 @@ with tempfile.TemporaryDirectory() as tmp:
             (root / 'settings.json').write_text(json.dumps(sample))
             (root / 'key.dat').write_bytes(b'test')
             approved = hashlib.sha256((root / 'approved.json').read_bytes()).hexdigest()
-            legacy = dict(Id='untouched', RestartCount=0, State=dict(StartedAt='unchanged'))
+            legacy = dict(Id=pin, Config={'Labels': {'com.docker.compose.service': 'market_backend'}},
+                          RestartCount=0, State=dict(StartedAt='unchanged'))
+            sample['market_id'] = pin
             sample['key_gid'] = (root / 'key.dat').stat().st_gid
             (root / 'settings.json').write_text(json.dumps(sample))
             with patch.dict(g, trusted=lambda p, *args: p.read_bytes(), healthy=Mock(return_value=legacy),

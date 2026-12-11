@@ -100,6 +100,22 @@ def networks(cfg):
     check(inspect('image', cfg['nginx_image'])['Id'] == cfg['nginx_image'], 'local nginx')
 
 
+def runtime_id(meta, role):
+    driver = docker('info', '--format', '{{.Driver}}')
+    check(driver in ('overlay2', 'overlayfs'), 'unsupported Docker image store')
+    ident = meta['files'][role]['config'] if driver == 'overlay2' else meta['images'][role]
+    check(re.fullmatch('sha256:' + SHA, ident), 'invalid pinned runtime ID')
+    return ident
+
+
+def legacy_market(cfg):
+    # Inspect only. This project uses Compose v1 names for the legacy stack.
+    obj = healthy('hihing_market_backend_1')
+    check(obj['Config']['Labels'].get('com.docker.compose.service') == 'market_backend'
+          and obj['Id'] == cfg['market_id'], 'legacy owner changed')
+    return obj
+
+
 def load_image(role, meta, stream):
     spec = meta['files'][role]
     size = spec['bytes']
@@ -115,9 +131,11 @@ def load_image(role, meta, stream):
         check(not stream.read(1) and digest.hexdigest() == spec['sha256'], 'unapproved archive')
         f.seek(0)
         docker('image', 'load', stdin=f)
-    image = inspect('image', meta['images'][role])
+    expected = runtime_id(meta, role)
+    image = inspect('image', expected)
     labels = image['Config']['Labels']
-    check(image['Id'] == meta['images'][role] and labels['org.opencontainers.image.title'] == ROLES[role]
+    check(image['Id'] == expected and image['Os'] == 'linux' and image['Architecture'] == 'amd64'
+          and labels['org.opencontainers.image.title'] == ROLES[role]
           and labels['org.opencontainers.image.revision'] == meta['source']['platform' if role == 'java' else 'market'],
           'wrong image role or revision')
 
@@ -146,7 +164,7 @@ def verify(role, cfg, meta, pin):
         name = service + '-' + slot
         obj = healthy(name)
         router = slot == 'router'
-        expected = cfg['nginx_image'] if router else meta['images'][role]
+        expected = cfg['nginx_image'] if router else runtime_id(meta, role)
         check(obj['Image'] == expected and obj['Config']['Labels']['kr.co.hihing.stage0'] == pin
               and not obj['HostConfig']['PortBindings'] and obj['HostConfig']['ReadonlyRootfs'], name)
         nets = {BACK} if role == 'java' else ({FRONT, BACK} if router else {BACK, OUT})
@@ -173,7 +191,7 @@ def install(role, cfg, meta, pin):
              if role == 'java' else """node -e "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" """)
     opts = ['--group-add', str(cfg['key_gid']), '--mount', 'type=bind,src=' + str(ROOT / 'key.dat') + ',dst=/run/identity/key.dat,readonly']
     for slot in ('1', '2'):
-        launch(service + '-' + slot, meta['images'][role], [BACK] if role == 'java' else [BACK, OUT],
+        launch(service + '-' + slot, runtime_id(meta, role), [BACK] if role == 'java' else [BACK, OUT],
                probe, opts, [], environment(role, cfg), pin)
     conf = ROOT / (role + '.conf')
     publish(conf, trusted(ROOT / 'router.conf').decode().replace('@SERVICE@', service))
@@ -231,9 +249,11 @@ def run(args):
     check(trusted(ROOT / 'key.dat', 0o640) and (ROOT / 'key.dat').stat().st_gid == cfg['key_gid'], 'key group')
     route = trusted(ROUTE).decode().strip()
     check(route == 'market' or (args == ['status'] and route == 'bridge'), 'route must be market')
-    market = healthy('market_backend')
+    market = legacy_market(cfg)
     networks(cfg)
     if args[0] == 'preflight':
+        for role in ROLES:
+            runtime_id(meta, role)
         for name in PLATFORMS:
             healthy(name)
         trusted(ROOT / 'router.conf')
@@ -248,7 +268,7 @@ def run(args):
         else:
             verify('bridge', cfg, meta, pin)
             platforms(cfg, meta)
-    after = healthy('market_backend')
+    after = legacy_market(cfg)
     check(all(market[k] == after[k] for k in ('Id', 'RestartCount'))
           and market['State']['StartedAt'] == after['State']['StartedAt'], 'market changed')
     if args[0] == 'pilot':

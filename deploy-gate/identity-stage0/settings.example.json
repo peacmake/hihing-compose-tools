@@ -3,6 +3,7 @@
   "approved_egress_ipv4": "",
   "egress_network_id": "",
   "nginx_image": "",
+  "market_id": "",
   "key_gid": 0,
   "key_password": "",
   "pilot_phone": "",

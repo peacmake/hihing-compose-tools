@@ -11,6 +11,10 @@
 
 ## 운영 승인 후 최초 등록할 항목
 
+관리자용 `deploy-gate/identity-stage0/register.py`는 운영 관리자 터미널에서 검토된 소스와 명세의 해시를 독립 검증하고 호출한다. SSH 사용자의 관리자 인증과 지정 번호 입력을 분리한다. 번호는 표시하지 않고 두 번 확인한다. 초기 등록은 `market`을 유지하고 실인증 전환 파일을 만들지 않는다. 등록 전 기존 게이트 해시, 기존 마켓 ID와 역할, 등록 도메인과 실제 송신 공인 IP를 대조한다. 기존 게이트를 보관하고 신규 허용 명령과 전용 설정만 설치한다. 최초 등록 검사에 실패하면 이번에 만든 자원만 회수한다.
+
+운영 마켓은 Compose 서비스 라벨 `market_backend`와 컨테이너 이름 `hihing_market_backend_1`, 관리자 등록 당시 ID를 함께 대조한다. 마켓에는 조회 외 동작을 하지 않는다. 검증 이미지의 OCI 인덱스와 linux/amd64 설정 및 각 레이어를 확인하고 동일한 파일에서 두 ID를 고정한다. 운영 Docker의 overlay2는 설정 해시, 스테이징의 overlayfs는 OCI 인덱스 해시를 사용한다. 다른 저장 방식은 차단한다. 운영 Docker 설정은 변경하지 않는다.
+
 기존 배포 게이트는 자신의 허용 목록, 계정 권한과 Compose 설정을 변경할 수 없다. 별도 운영 구성관리 절차를 통해 아래 항목을 등록한다. 스테이징에서 올린 파일을 루트 권한으로 실행하거나 게이트 설치 전체를 다시 실행하지 않는다.
 
 - 검토한 도구 커밋의 `deploy-gate/hihing-deploy-gate`에 추가된 제한 명령과 `deploy-gate/identity-stage0/` 하위 전용 헬퍼를 등록한다. 설치 경로는 각각 `/usr/local/sbin/hihing-deploy-gate`와 `/usr/local/sbin/hihing-identity-stage0`이며 root 소유, 권한은 각각 0755와 0700이다. 전용 sudoers는 visudo 검사 후 0440으로 별도 등록한다. 기존 접근 키와 다른 서비스 권한은 유지한다.
