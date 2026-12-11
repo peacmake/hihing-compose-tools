@@ -89,10 +89,7 @@ def decide(obj, history):
     return 'restart-unverified'
 
 
-def main():
-    if (Path.home() != ROOT or os.uname().nodename != 'hihing-dev-server'
-            or (ROOT / '.hihing-deploy-profile').read_text().strip() != 'hs'):
-        raise SystemExit('staging only')
+def monitor(after_check=None):
     os.umask(0o077)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / 'watch.lock').open('a') as lock:
@@ -108,12 +105,24 @@ def main():
             file = STATE / 'attempts.json'
             history = json.loads(file.read_text()) if file.exists() else []
             record['action'] = decide(obj, [t for t in history if time.time() - t < 3600])
+            if after_check and not (STATE / 'maintenance').exists():
+                try:
+                    record['tls'] = after_check(gateway)
+                except Exception as exc:
+                    record['tls'] = 'error-' + type(exc).__name__
         except Exception as exc:
             record['action'] = 'error-' + type(exc).__name__
         save(STATE / 'last.json', record)
-        if record['action'] != 'observe':
+        if record['action'] != 'observe' or record.get('tls', 'joined') != 'joined':
             with (STATE / 'events.jsonl').open('a') as events:
                 print(json.dumps(record, sort_keys=True), file=events)
+
+
+def main():
+    if (Path.home() != ROOT or os.uname().nodename != 'hihing-dev-server'
+            or (ROOT / '.hihing-deploy-profile').read_text().strip() != 'hs'):
+        raise SystemExit('staging only')
+    monitor()
 
 
 if __name__ == '__main__':
