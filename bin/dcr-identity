@@ -92,13 +92,102 @@ if [[ $svc == mobile-ok-java ]]; then
 else
   probe="node -e \"fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
 fi
+# Stable private endpoint. A Docker alias disappears too late during docker stop:
+# callers can hit a listener that has already begun shutting down.
+route_dir="$state/$svc"
+router="$svc-router"
+mkdir -p "$route_dir"
+chmod 755 "$route_dir"
+switch_route() {
+  local next=$1 peer=$2 prior='' generation config worker children activated=0
+  generation="${next:0:12}"
+  config="$route_dir/next.conf"
+  {
+    cat <<EOF
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events { worker_connections 512; }
+http {
+  access_log off;
+  client_body_temp_path /tmp/client;
+  proxy_temp_path /tmp/proxy;
+  fastcgi_temp_path /tmp/fastcgi;
+  uwsgi_temp_path /tmp/uwsgi;
+  scgi_temp_path /tmp/scgi;
+  client_max_body_size 16k;
+  client_body_timeout 5s;
+  client_header_timeout 5s;
+  keepalive_timeout 0;
+  upstream replicas {
+    server target-$generation:8080;
+EOF
+    if [[ -n $peer ]]; then
+      echo "    server target-${peer:0:12}:8080;"
+    fi
+    cat <<EOF
+  }
+  server {
+    listen 8080;
+    add_header X-Identity-Generation $generation always;
+    location / {
+      proxy_pass http://replicas;
+      proxy_http_version 1.1;
+      proxy_set_header Connection close;
+      proxy_next_upstream off;
+      proxy_connect_timeout 1s;
+      proxy_read_timeout 16s;
+    }
+  }
+}
+EOF
+  } > "$config"
+  chmod 644 "$config"
+  if docker container inspect "$router" >/dev/null 2>&1; then
+    [[ $(docker inspect -f '{{index .Config.Labels "kr.co.hihing.identity-staging"}}' "$router") == 1 ]]
+    docker exec "$router" nginx -t -c /routes/next.conf
+    prior=$(docker exec "$router" cat /proc/1/task/1/children)
+    [[ -n $prior ]]
+    mv "$config" "$route_dir/nginx.conf"
+    docker kill --signal=HUP "$router" >/dev/null
+  else
+    mv "$config" "$route_dir/nginx.conf"
+    docker run -d --name "$router" --network "$network" --network-alias "$svc" \
+      --label "$owner=1" --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
+      --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m --pids-limit 32 --memory 64m \
+      --restart unless-stopped --health-cmd 'curl -fsS -o /dev/null http://127.0.0.1:8080/health' \
+      --health-interval 5s --health-timeout 3s --health-retries 3 \
+      -v "$route_dir:/routes:ro" --entrypoint nginx "$(docker image inspect hsmaster-nginx -f '{{.Id}}')" \
+      -c /routes/nginx.conf -g 'daemon off;' >/dev/null
+  fi
+  # A reload can fail or finish asynchronously. Verify the responding generation
+  # and wait for every previous worker (including in-flight POSTs) to exit.
+  for attempt in {1..90}; do
+    if docker exec "$router" curl -fsS --max-time 2 -D - -o /dev/null http://127.0.0.1:8080/health 2>/dev/null |
+       tr -d '\r' | grep -Fxiq "X-Identity-Generation: $generation"; then
+      children=$(docker exec "$router" cat /proc/1/task/1/children)
+      activated=1
+      for worker in $prior; do
+        if [[ " $children " == *" $worker "* ]]; then activated=0; fi
+      done
+      if [[ $activated == 1 ]]; then
+        echo "$router generation=$generation previous workers drained"
+        return 0
+      fi
+    fi
+    sleep .25
+  done
+  echo "$router 전환 미확인, 이전 인스턴스를 유지합니다." >&2
+  exit 1
+}
+
 for index in 1 2; do
   name="$svc-$index"
   old=$(docker ps -aq --no-trunc --filter "name=^/$name$")
   if [[ -n $old ]]; then
     [[ $(docker inspect -f '{{index .Config.Labels "kr.co.hihing.identity-staging"}}' "$old") == 1 ]]
   fi
-  candidate=$(docker run -d --name "$name-warm-$$" --network "$network-warm" \
+  candidate=$(docker run -d --init --name "$name-warm-$$" --network "$network-warm" \
     --label "$owner=1" --label "kr.co.hihing.commit=$rev" --env-file "$envfile" \
     --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m --cap-drop ALL --security-opt no-new-privileges \
     --memory 512m --cpus 1 --pids-limit 256 --stop-timeout 25 --restart unless-stopped \
@@ -111,15 +200,27 @@ for index in 1 2; do
   if [[ $(docker inspect -f '{{.State.Health.Status}}' "$candidate") != healthy ]]; then
     echo "$name 준비 실패, 기존 인스턴스를 유지합니다." >&2; exit 1
   fi
-  docker network connect --alias "$svc" "$network" "$candidate"
+  docker network connect --alias "target-${candidate:0:12}" "$network" "$candidate"
   docker network disconnect "$network-warm" "$candidate"
   docker exec "$candidate" sh -ec "$probe"
+  peer=$(docker ps -q --no-trunc --filter "name=^/$svc-$((3-index))$" --filter "label=$owner=1" --filter health=healthy)
+  if [[ -n $peer ]]; then
+    aliases=$(docker inspect -f '{{json (index .NetworkSettings.Networks "hihing-identity-staging").Aliases}}' "$peer")
+    [[ $aliases == *"target-${peer:0:12}"* ]] || peer=''
+  fi
+  # Once nginx could be using the replacement, never discard it on an error.
+  ready=$candidate
+  candidate=''
+  switch_route "$ready" "$peer"
   if [[ -n $old ]]; then
-    # The other replica and the healthy replacement are both still serving.
     docker stop --time 25 "$old" >/dev/null
+    if [[ $svc == hihing-user-identity && ${ROLLING_CHECK:-0} == 1 ]]; then
+      docker logs "$old" 2>&1 | awk '/compare .* (match|unavailable|mismatch)/ {count[$NF]++}
+        END {printf "retired replica comparisons: match=%d unavailable=%d mismatch=%d\n", count["match"], count["unavailable"], count["mismatch"]}'
+    fi
     docker rm "$old" >/dev/null
   fi
-  docker rename "$candidate" "$name"
+  docker rename "$ready" "$name"
   candidate=''
   echo "$name healthy $rev"
 done
