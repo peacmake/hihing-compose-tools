@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Freeze verified staging images. No production transport, runtime filesystem or env export."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+HOME = Path('/home/hsmaster')
+STATE = HOME / '.local/state/hihing-identity-staging'
+TOOLS = HOME / 'hihing-compose-tools'
+PLATFORM = HOME / 'hihing-platform-api'
+JAVA = 'hihing-user-identity'
+BRIDGE = JAVA + '-bridge'
+SITE = 'https://market.hihing.co.kr'
+MODULE = 'core/modules/identity-verification/identity-verification.service.js'
+
+
+def require(ok, msg):
+    if not ok:
+        raise SystemExit('STOP ' + msg)
+
+
+def read(*args):
+    return sp.check_output(args, text=True, timeout=60).strip()
+
+
+def revision(repo, branch):
+    def git(*args):
+        return read('git', '-C', repo, *args)
+    sha = git('rev-parse', 'HEAD')
+    require(git('branch', '--show-current') == branch and not git('status', '--porcelain')
+            and sha == git('rev-parse', branch) == git('rev-parse', 'origin/' + branch)
+            and git('ls-remote', '--exit-code', 'origin', 'refs/heads/' + branch).split()[0] == sha,
+            repo.name + ' source drift')
+    return sha
+
+
+def healthy(name, snapshot):
+    obj = json.loads(read('docker', 'container', 'inspect', name))[0]
+    require(obj['State']['Running'] and obj['State']['Health']['Status'] == 'healthy', name)
+    snapshot[name] = (obj['Id'], obj['State']['StartedAt'], obj['RestartCount'])
+    return obj
+
+
+def snapshot():
+    rev = {'platform': revision(PLATFORM, 'master'), 'market': revision(HOME / 'market_backend', 'master'),
+           'tools': revision(TOOLS, 'main')}
+    live = {}
+    healthy('market_backend', live)
+    release = (PLATFORM / '.nest-release').read_text().strip()
+    require(re.fullmatch(r'[0-9]+-[0-9]+', release), 'invalid Platform release')
+    folder = '.nest-releases/' + release
+    digest = hashlib.sha256((PLATFORM / folder / MODULE).read_bytes()).hexdigest()
+    for i in range(1, 5):
+        name = 'hihing-platform-api-' + str(i)
+        obj = healthy(name, live)
+        env = dict(s.split('=', 1) for s in obj['Config']['Env'])
+        require(env.get('MOBILE_OK_RELAY_APPLY') == '1' and env.get('MOBILE_OK_SITE_URL') == SITE
+                and (env.get('MOBILE_OK_NEW_ROUTE') or 'market') == 'market'
+                and not env.get('MOBILE_OK_ROUTE_FILE') and not env.get('MOBILE_OK_PILOT_PHONES'),
+                name + ' legacy route')
+        processes = read('docker', 'top', name, '-eo', 'pid,args').splitlines()
+        require(any(line.split(maxsplit=1)[1:] == ['node ' + folder + '/main.js'] for line in processes)
+                and read('docker', 'exec', name, 'sha256sum', folder + '/' + MODULE).split()[0] == digest,
+                name + ' running release drift')
+    images = {}
+    net = JAVA + '-staging'
+    require(read('docker', 'network', 'inspect', '-f', '{{.Internal}}', net) == 'true', 'network')
+    for service, role, source in [(JAVA, 'java', 'platform'), (BRIDGE, 'bridge', 'market')]:
+        ids = set()
+        for slot in ('router', '1', '2'):
+            name = service + '-' + slot
+            obj = healthy(name, live)
+            labels = obj['Config']['Labels']
+            require(labels.get('kr.co.hihing.identity-staging') == '1'
+                    and labels.get('kr.co.hihing.identity-service') == service
+                    and list(obj['NetworkSettings']['Networks']) == [net]
+                    and not obj['HostConfig']['PortBindings'], name + ' isolation')
+            if slot != 'router':
+                require(labels.get('kr.co.hihing.commit') == rev[source], name + ' commit')
+                ids.add(obj['Image'])
+        require(len(ids) == 1, service + ' replicas differ')
+        image = json.loads(read('docker', 'image', 'inspect', ids.pop()))[0]
+        labels = image['Config']['Labels']
+        require(labels.get('org.opencontainers.image.revision') == rev[source]
+                and labels.get('org.opencontainers.image.title') == service
+                and image['Os'] == 'linux' and image['Architecture'] == 'amd64'
+                and not any(v.startswith(('MOBILE_OK_', 'HIHING_IDENTITY_')) for v in image['Config']['Env']),
+                service + ' image metadata')
+        images[role] = image['Id']
+    return {'stage': 0, 'route': 'market', 'source': rev, 'release': release,
+            'module_sha256': digest, 'images': images}, live
+
+
+def export_image(image, path):
+    # Immutable image ID only. Never commit/export a running container or synthetic volume.
+    with path.open('xb') as out, sp.Popen(['docker', 'image', 'save', image], stdout=sp.PIPE) as save:
+        sp.run(['gzip', '-1n'], stdin=save.stdout, stdout=out, check=True)
+        require(save.wait() == 0, 'image export')
+    sp.run(['gzip', '-t', path], check=True)
+    return {'sha256': read('sha256sum', path).split()[0], 'bytes': path.stat().st_size}
+
+
+def main():
+    os.umask(0o077)
+    require(Path.home() == HOME and Path(__file__).resolve().parent.parent == TOOLS
+            and (HOME / '.hihing-deploy-profile').read_text().strip() == 'hs', 'staging only')
+    require(sys.argv[1:] in ([], ['--package'], ['--check']), 'usage: prepare-identity-stage0 [--package|--check]')
+    with (STATE / 'deploy.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        meta, live = snapshot()
+        print(json.dumps(meta, sort_keys=True), flush=True)
+        if not sys.argv[1:]:
+            return
+        base = STATE / 'releases'
+        name = '-'.join([meta['release']] + [x[:12] for x in meta['source'].values()])
+        target = base / name
+        if sys.argv[1] == '--check':
+            pinned = json.loads((target / 'manifest.json').read_text())
+            files = pinned.pop('files')
+            require(meta == pinned, 'candidate drift')
+            for role in meta['images']:
+                path = target / (role + '.tar.gz')
+                require(path.stat().st_size == files[role]['bytes']
+                        and read('sha256sum', path).split()[0] == files[role]['sha256'], role + ' checksum')
+            print(target)
+            return
+        require(not target.exists(), 'already packaged, use --check')
+        base.mkdir(mode=0o700, exist_ok=True)
+        work = Path(tempfile.mkdtemp(dir=base))
+        try:
+            test = PLATFORM / 'services' / JAVA / 'test/run-parallel-staging.sh'
+            sp.run(['bash', test], check=True, timeout=180, env=dict(os.environ, ROLLING_CHECK='0'))
+            files = {role: export_image(image, work / (role + '.tar.gz'))
+                     for role, image in meta['images'].items()}
+            require(snapshot() == (meta, live), 'source, route or live containers changed while packaging')
+            (work / 'manifest.json').write_text(json.dumps(dict(meta, files=files), indent=2) + '\n')
+            work.rename(target)
+            print('PASS staging-only candidate', target)
+            print(read('sha256sum', target / 'manifest.json'))
+        finally:
+            if work.exists():
+                shutil.rmtree(work)
+
+
+if __name__ == '__main__':
+    main()

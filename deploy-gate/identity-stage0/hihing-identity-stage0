@@ -1,0 +1,273 @@
+#!/usr/bin/python3 -I
+"""Restricted initial installation only. No shell, service replacement, downloads or user-supplied paths."""
+import fcntl
+import grp
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ROOT = Path('/etc/hihing/identity-stage0')
+ROUTE = ROOT / 'routes/route'
+SITE = 'https://market.hihing.co.kr'
+JAVA = 'hihing-user-identity'
+BRIDGE = JAVA + '-bridge'
+BACK, FRONT, OUT = ('hihing-identity-' + x for x in ('crypto', 'front', 'egress'))
+ROLES = {'java': JAVA, 'bridge': BRIDGE}
+PLATFORMS = ['hihing-platform-api-' + str(i) for i in range(1, 5)]
+SHA = r'[0-9a-f]{64}'
+DOCKER = '/usr/bin/docker'
+
+
+def check(ok, label):
+    if not ok:
+        raise SystemExit('STOP ' + label)
+
+
+def trusted(path, mode=None):
+    st = path.lstat()
+    check(st.st_uid == 0 and stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022
+          and (mode is None or stat.S_IMODE(st.st_mode) == mode), path.name)
+    return path.read_bytes()
+
+
+def publish(path, data, group=None):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(data.encode())
+        if group is not None:
+            os.fchown(tmp.fileno(), 0, grp.getgrnam(group).gr_gid)
+        os.fchmod(tmp.fileno(), 0o640 if group else 0o644)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+
+
+def docker(*args, **kw):
+    return sp.check_output([DOCKER, *args], timeout=180, **kw).decode().strip()
+
+
+def inspect(kind, name):
+    return json.loads(docker(kind, 'inspect', name))[0]
+
+
+def healthy(name):
+    obj = inspect('container', name)
+    check(obj['State']['Running'] and obj['State']['Health']['Status'] == 'healthy', name)
+    return obj
+
+
+def validate(cfg):
+    check(cfg['site'] == SITE and ipaddress.IPv4Address(cfg['approved_egress_ipv4']).is_global
+          and re.fullmatch(SHA, cfg['egress_network_id']) and re.fullmatch('sha256:' + SHA, cfg['nginx_image']),
+          'registered site, egress or router')
+    check(re.fullmatch(r'010[0-9]{8}', cfg['pilot_phone']) and cfg['pilot_phone'] != '01000000000',
+          'one approved pilot required')
+    secrets = [cfg[k + '_secret'] for k in ('bridge', 'crypto', 'route', 'relay')]
+    check(all(re.fullmatch(SHA, v) for v in secrets) and len(set(secrets)) == 4, 'separate credentials')
+    check(cfg['key_password'] and cfg['key_password'] != 'synthetic-test-only'
+          and type(cfg['key_gid']) is int and cfg['key_gid'] > 0, 'registered key')
+
+
+def environment(role, cfg):
+    env = {'MOBILE_OK_KEY_FILE': '/run/identity/key.dat', 'MOBILE_OK_KEY_PASSWORD': cfg['key_password'],
+           'MOBILE_OK_CRYPTO_SECRET': cfg['crypto_secret']}
+    if role == 'java':
+        return dict(env, MOBILE_OK_PROVIDER_ENV='production', MOBILE_OK_SITE_URL=SITE,
+                    MOBILE_OK_CRYPTO_ONLY='1', MOBILE_OK_INTERNAL_RELAY_SECRET=cfg['relay_secret'])
+    return dict(env, NODE_ENV='production', HIHING_IDENTITY_BRIDGE_PROFILE='production',
+                PROD_SITE_URL=SITE, MOBILE_OK_MARKET_STAGE='0', MOBILE_OK_PILOT_PHONES=cfg['pilot_phone'],
+                MOBILE_OK_INTERNAL_RELAY_URL='http://' + JAVA + ':8080',
+                MOBILE_OK_BRIDGE_SECRET=cfg['bridge_secret'], MOBILE_OK_ROUTE_SECRET=cfg['route_secret'])
+
+
+def networks(cfg):
+    workers = {s + '-' + i for s in ROLES.values() for i in ('1', '2')}
+    for name, allowed in [(BACK, workers | {JAVA + '-router', BRIDGE + '-router'}),
+                          (FRONT, set(PLATFORMS) | {BRIDGE + '-router'}),
+                          (OUT, {BRIDGE + '-1', BRIDGE + '-2'})]:
+        net = inspect('network', name)
+        check(net['Driver'] == 'bridge' and net['Internal'] == (name != OUT)
+              and all(c['Name'] in allowed for c in (net['Containers'] or {}).values()), name)
+        if name == OUT:
+            check(net['Id'] == cfg['egress_network_id'], 'egress network changed')
+    check(inspect('image', cfg['nginx_image'])['Id'] == cfg['nginx_image'], 'local nginx')
+
+
+def load_image(role, meta, stream):
+    spec = meta['files'][role]
+    size = spec['bytes']
+    check(0 < size <= 1024**3, 'archive size')
+    digest = hashlib.sha256()
+    with tempfile.TemporaryFile() as f:
+        while size:
+            block = stream.read(min(size, 1024**2))
+            check(block, 'short archive')
+            digest.update(block)
+            f.write(block)
+            size -= len(block)
+        check(not stream.read(1) and digest.hexdigest() == spec['sha256'], 'unapproved archive')
+        f.seek(0)
+        docker('image', 'load', stdin=f)
+    image = inspect('image', meta['images'][role])
+    labels = image['Config']['Labels']
+    check(image['Id'] == meta['images'][role] and labels['org.opencontainers.image.title'] == ROLES[role]
+          and labels['org.opencontainers.image.revision'] == meta['source']['platform' if role == 'java' else 'market'],
+          'wrong image role or revision')
+
+
+def launch(name, image, nets, probe, options, cmd, env, pin):
+    args = ['run', '-d', '--name', name, '--pull=never', '--init', '--read-only', '--cap-drop=ALL',
+            '--security-opt=no-new-privileges', '--tmpfs=/tmp:rw,nosuid,nodev,size=64m',
+            '--memory=512m', '--cpus=1', '--pids-limit=256', '--stop-timeout=25',
+            '--restart=unless-stopped', '--label=kr.co.hihing.stage0=' + pin,
+            '--health-cmd', probe, '--health-interval=5s', '--health-retries=4', '--health-timeout=3s']
+    for net in nets:
+        args.extend(['--network', net if net.startswith('name=') else 'name=' + net])
+    for key in env:
+        args.extend(['--env', key])
+    docker(*args, *options, image, *cmd, env=dict(os.environ, **env))
+    for _ in range(40):
+        if inspect('container', name)['State']['Health']['Status'] == 'healthy':
+            return
+        time.sleep(1)
+    raise SystemExit('STOP readiness ' + name)
+
+
+def verify(role, cfg, meta, pin):
+    service = ROLES[role]
+    for slot in ('1', '2', 'router'):
+        name = service + '-' + slot
+        obj = healthy(name)
+        router = slot == 'router'
+        expected = cfg['nginx_image'] if router else meta['images'][role]
+        check(obj['Image'] == expected and obj['Config']['Labels']['kr.co.hihing.stage0'] == pin
+              and not obj['HostConfig']['PortBindings'] and obj['HostConfig']['ReadonlyRootfs'], name)
+        nets = {BACK} if role == 'java' else ({FRONT, BACK} if router else {BACK, OUT})
+        check(set(obj['NetworkSettings']['Networks']) == nets, 'unexpected network ' + name)
+        if router:
+            net = BACK if role == 'java' else FRONT
+            check(service in obj['NetworkSettings']['Networks'][net]['Aliases'], 'router alias')
+            result = docker('exec', name, 'curl', '-fsS', '--max-time', '3', 'http://127.0.0.1:8080/health')
+            check(json.loads(result)['service'] == service, 'wrong upstream')
+        else:
+            env = dict(v.split('=', 1) for v in obj['Config']['Env'])
+            check(environment(role, cfg).items() <= env.items(), 'credentials or phase drift')
+            check(any(m['Source'] == str(ROOT / 'key.dat') and m['Destination'] == '/run/identity/key.dat'
+                      and not m['RW'] for m in obj['Mounts']), 'read-only key')
+
+
+def install(role, cfg, meta, pin):
+    service = ROLES[role]
+    # Initial additive install only. Do not stop, rename, or adopt a colliding or failed instance.
+    names = set(docker('ps', '-a', '--format', '{{.Names}}').splitlines())
+    check(all(service + '-' + slot not in names for slot in ('1', '2', 'router')), 'existing instance')
+    load_image(role, meta, sys.stdin.buffer)
+    probe = ("bash -ec 'exec 3<>/dev/tcp/127.0.0.1/8080; printf \"GET /health HTTP/1.0\\r\\n\\r\\n\" >&3; head -1 <&3 | grep -q \" 200 \"'"
+             if role == 'java' else """node -e "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" """)
+    opts = ['--group-add', str(cfg['key_gid']), '--mount', 'type=bind,src=' + str(ROOT / 'key.dat') + ',dst=/run/identity/key.dat,readonly']
+    for slot in ('1', '2'):
+        launch(service + '-' + slot, meta['images'][role], [BACK] if role == 'java' else [BACK, OUT],
+               probe, opts, [], environment(role, cfg), pin)
+    conf = ROOT / (role + '.conf')
+    publish(conf, trusted(ROOT / 'router.conf').decode().replace('@SERVICE@', service))
+    public = BACK if role == 'java' else FRONT
+    # Bridge router needs a path to its workers. They only listen on crypto and egress.
+    nets = ['name=' + public + ',alias=' + service]
+    if role == 'bridge':
+        nets.append(BACK)
+    launch(service + '-router', cfg['nginx_image'], nets, 'curl -fsS -o /dev/null http://127.0.0.1:8080/health',
+           ['--user=10001:10001', '--mount', 'type=bind,src=' + str(conf) + ',dst=/routes/nginx.conf,readonly',
+            '--entrypoint=nginx'], ['-c', '/routes/nginx.conf', '-g', 'daemon off;'], {}, pin)
+    verify(role, cfg, meta, pin)
+
+
+def platforms(cfg, meta):
+    for name in PLATFORMS:
+        obj = healthy(name)
+        env = dict(v.split('=', 1) for v in obj['Config']['Env'])
+        expected = dict(MOBILE_OK_RELAY_APPLY='1', MOBILE_OK_NEW_ROUTE='market', MOBILE_OK_SITE_URL=SITE,
+                        MOBILE_OK_ROUTE_FILE='/run/hihing-identity/route', MOBILE_OK_BRIDGE_URL='http://' + BRIDGE + ':8080',
+                        MOBILE_OK_BRIDGE_SECRET=cfg['bridge_secret'], MOBILE_OK_PILOT_PHONES=cfg['pilot_phone'])
+        check(expected.items() <= env.items() and FRONT in obj['NetworkSettings']['Networks'], name + ' settings')
+        check(any(m['Source'] == str(ROUTE.parent) and m['Destination'] == '/run/hihing-identity'
+                  and not m['RW'] for m in obj['Mounts']), 'route mount')
+        processes = docker('top', name, '-eo', 'pid,args')
+        dirs = re.findall(r'(?m)^\s*\d+\s+node (\.nest-releases/[0-9-]+)/main\.js\s*$', processes)
+        check(len(dirs) == 1, 'Platform process')
+        module = dirs[0] + '/core/modules/identity-verification/identity-verification.service.js'
+        check(docker('exec', name, 'sha256sum', module).split()[0] == meta['module_sha256'], 'Platform module drift')
+        check(docker('exec', name, 'cat', expected['MOBILE_OK_ROUTE_FILE']) == ROUTE.read_text().strip(), 'route drift')
+        result = docker('exec', name, 'curl', '-fsS', '--max-time', '3', expected['MOBILE_OK_BRIDGE_URL'] + '/health')
+        check(json.loads(result)['service'] == BRIDGE, 'Platform bridge health')
+
+
+def run(args):
+    check(args in (['status'], ['rollback']) or (len(args) == 2
+          and args[0] in ('preflight', 'install-java', 'install-bridge', 'pilot')
+          and re.fullmatch(SHA, args[1])), 'invalid command')
+    for folder in (ROOT, ROUTE.parent):
+        st = folder.lstat()
+        check(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022, 'unsafe directory')
+    if args == ['rollback']:
+        publish(ROUTE, 'market\n')
+        (ROOT / 'pilot.once').unlink(missing_ok=True)
+        print('market selected for new transactions, keep existing token owners running')
+        return
+    manifest = trusted(ROOT / 'approved.json', 0o600)
+    pin = hashlib.sha256(manifest).hexdigest()
+    check(args == ['status'] or args[1] == pin, 'approved digest')
+    meta = json.loads(manifest)
+    check(meta['stage'] == 0 and meta['route'] == 'market'
+          and all(re.fullmatch('sha256:' + SHA, meta['images'][role]) for role in ROLES), 'stage')
+    cfg = json.loads(trusted(ROOT / 'settings.json', 0o600))
+    validate(cfg)
+    check(trusted(ROOT / 'key.dat', 0o640) and (ROOT / 'key.dat').stat().st_gid == cfg['key_gid'], 'key group')
+    route = trusted(ROUTE).decode().strip()
+    check(route == 'market' or (args == ['status'] and route == 'bridge'), 'route must be market')
+    market = healthy('market_backend')
+    networks(cfg)
+    if args[0] == 'preflight':
+        for name in PLATFORMS:
+            healthy(name)
+        trusted(ROOT / 'router.conf')
+    if args[0] == 'install-java':
+        install('java', cfg, meta, pin)
+    elif args[0] != 'preflight':
+        verify('java', cfg, meta, pin)
+        if args[0] == 'install-bridge':
+            install('bridge', cfg, meta, pin)
+            publish(ROOT / 'platform.env', 'MOBILE_OK_BRIDGE_SECRET=' + cfg['bridge_secret']
+                    + '\nMOBILE_OK_PILOT_PHONES=' + cfg['pilot_phone'] + '\n', 'hsmaster')
+        else:
+            verify('bridge', cfg, meta, pin)
+            platforms(cfg, meta)
+    after = healthy('market_backend')
+    check(all(market[k] == after[k] for k in ('Id', 'RestartCount'))
+          and market['State']['StartedAt'] == after['State']['StartedAt'], 'market changed')
+    if args[0] == 'pilot':
+        approval = ROOT / 'pilot.once'
+        check(trusted(approval, 0o600).decode().strip() == pin, 'separate pilot approval')
+        approval.unlink()
+        publish(ROUTE, 'bridge\n')
+    print('PASS', args[0], pin, 'route=' + ROUTE.read_text().strip())
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    os.environ.clear()
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    check(os.geteuid() == 0 and Path(__file__).resolve() == Path('/usr/local/sbin/hihing-identity-stage0'),
+          'installed helper only')
+    try:
+        with open('/run/hihing-identity-stage0.lock', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            run(sys.argv[1:])
+    except Exception as exc:
+        raise SystemExit('STOP identity-stage0 ' + type(exc).__name__)

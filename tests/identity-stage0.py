@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Offline gate tests. Do not use SSH, Docker, the real approval directory or a vendor."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess as sp
+import tempfile
+from unittest.mock import Mock, patch
+
+repo = Path(__file__).resolve().parents[1]
+assets = repo / 'deploy-gate/identity-stage0'
+g = runpy.run_path(str(assets / 'hihing-identity-stage0'))['run'].__globals__
+pin = 'a' * 64
+sample = dict(site=g['SITE'], approved_egress_ipv4='8.8.8.8', egress_network_id=pin,
+              nginx_image='sha256:' + pin, key_gid=33333, key_password='test', pilot_phone='01000000001',
+              bridge_secret='b' * 64, crypto_secret='c' * 64, relay_secret='d' * 64, route_secret='e' * 64)
+
+
+def reject(fn, *args):
+    try:
+        fn(*args)
+    except (SystemExit, FileNotFoundError):
+        return
+    raise AssertionError('expected refusal')
+
+
+g['validate'](sample)
+for changes in (dict(site='https://mobile-ok-fixture.invalid'), dict(key_password='synthetic-test-only'),
+                dict(pilot_phone=''), dict(pilot_phone='01000000000'), dict(pilot_phone='01000000001,01000000002'),
+                dict(relay_secret='c' * 64), dict(egress_network_id=''), dict(key_gid=0)):
+    reject(g['validate'], dict(sample, **changes))
+java, bridge = (g['environment'](role, sample) for role in ('java', 'bridge'))
+assert java['MOBILE_OK_CRYPTO_ONLY'] == '1' and 'MOBILE_OK_BRIDGE_SECRET' not in java
+assert bridge['MOBILE_OK_MARKET_STAGE'] == '0' and 'MOBILE_OK_INTERNAL_RELAY_SECRET' not in bridge
+assert bridge['PROD_SITE_URL'] == java['MOBILE_OK_SITE_URL'] == g['SITE']
+print('PASS production binding, single pilot, key separation and fixed stage')
+meta = dict(files={'java': dict(bytes=3, sha256=hashlib.sha256(b'abc').hexdigest())},
+            stage=0, route='market', images={'java': 'sha256:' + pin, 'bridge': 'sha256:' + pin},
+            source={'platform': '1' * 40})
+with patch.dict(g, docker=Mock(return_value='')):
+    for payload in [b'', b'ab', b'bad', b'abcd']:
+        reject(g['load_image'], 'java', meta, io.BytesIO(payload))
+    g['docker'].assert_not_called()
+    g['docker'].return_value = g['JAVA'] + '-1'
+    reject(g['install'], 'java', sample, meta, pin)
+    assert g['docker'].call_count == 1
+print('PASS truncated, changed, extended archive and existing instance rejected before loading')
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    route = root / 'routes/route'
+    route.parent.mkdir()
+    route.write_text('bridge\n')
+    approval = root / 'pilot.once'
+    approval.write_text(pin)
+    script = repo / 'deploy-gate/hihing-deploy-gate'
+    for name, body in dict(sudo='echo "$@"', logger=':', ssh='exit 91').items():
+        f = root / name
+        f.write_text('#!/bin/sh\n' + body + '\n')
+        f.chmod(0o755)
+    env = dict(PATH=tmp + ':/usr/bin:/bin', SSH_CLIENT='127.0.0.1 0 22')
+    for command in ['status', 'rollback', 'preflight ' + pin, 'install-java ' + pin, 'install-bridge ' + pin,
+                    'pilot ' + pin, 'pilot', 'install-market ' + pin, 'install-java bad', 'status extra',
+                    'install-java ' + pin + ';id', 'rollback\nid', 'pilot ' + pin + ' extra', 'restart platform']:
+        result = sp.run(['bash', script], env=dict(env, SSH_ORIGINAL_COMMAND='identity-stage0 ' + command),
+                        capture_output=True, text=True)
+        if command.split()[0] in ('status', 'rollback') and len(command.split()) == 1 or command in [
+                verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'pilot')]:
+            assert result.stdout.strip() == '-n /usr/local/sbin/hihing-identity-stage0 ' + command
+        else:
+            assert result.returncode == 126 and not result.stdout
+    for arg in [[], ['--plan']]:
+        assert 'OFFLINE' in sp.check_output(['bash', repo / 'bin/dp-identity-stage0', *arg], env=env, text=True)
+    print('PASS no-SSH plan and exact allowlist including injection rejection')
+    with patch.dict(g, ROOT=root, ROUTE=route, docker=Mock(side_effect=AssertionError)):
+        # Model root ownership only for the test's two temporary directories.
+        real_lstat = Path.lstat
+        def owned(p):
+            st = real_lstat(p)
+            if p in (root, route.parent):
+                return Mock(st_uid=0, st_mode=st.st_mode)
+            return st
+        with patch.object(Path, 'lstat', owned):
+            g['run'](['rollback'])
+            assert route.read_text() == 'market\n' and not approval.exists()
+            reject(g['run'], ['pilot', 'bad'])
+            (root / 'approved.json').write_text(json.dumps(meta))
+            (root / 'settings.json').write_text(json.dumps(sample))
+            (root / 'key.dat').write_bytes(b'test')
+            approved = hashlib.sha256((root / 'approved.json').read_bytes()).hexdigest()
+            legacy = dict(Id='untouched', RestartCount=0, State=dict(StartedAt='unchanged'))
+            sample['key_gid'] = (root / 'key.dat').stat().st_gid
+            (root / 'settings.json').write_text(json.dumps(sample))
+            with patch.dict(g, trusted=lambda p, *args: p.read_bytes(), healthy=Mock(return_value=legacy),
+                            networks=Mock(), verify=Mock(), platforms=Mock(), validate=Mock()):
+                reject(g['run'], ['pilot', pin])
+                reject(g['run'], ['pilot', approved])
+                approval.write_text(approved)
+                g['platforms'].side_effect = SystemExit('stale platform')
+                reject(g['run'], ['pilot', approved])
+                assert route.read_text() == 'market\n' and approval.exists()
+                g['platforms'].side_effect = None
+                g['run'](['pilot', approved])
+                assert route.read_text() == 'bridge\n' and not approval.exists()
+                g['run'](['rollback'])
+                reject(g['run'], ['pilot', approved])
+                assert route.read_text() == 'market\n'
+print('PASS missing approval, stale Platform, one-shot pilot, rollback without Git, Docker or SDK')

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# No arguments, including --plan, must be safe to run without any production connection.
+set -euo pipefail
+umask 077
+dir=$(cd "$(dirname "$0")" && pwd)
+if [[ $# == 0 || ( $# == 1 && $1 == --plan ) ]]; then
+  echo "OFFLINE: preflight -> install-java -> install-bridge -> dp-platform (separately) -> status"
+  echo "Default market. Separate pilot approval required. Recovery: rollback."
+  exit 0
+fi
+[[ $# == 2 && $1 == --apply && $(id -un) == hsmaster && $HOME == /home/hsmaster ]] || exit 2
+[[ $(<"$HOME/.hihing-deploy-profile") == hs ]] || exit 2
+case "$2" in
+  rollback|status) exec ssh -T -o BatchMode=yes hihing-prod-deploy identity-stage0 "$2" </dev/null ;;
+  preflight|install-java|install-bridge|pilot) ;;
+  *) exit 2 ;;
+esac
+# A rollback must never require a working Git remote, build, image or healthy Java service.
+checked=$("$dir/prepare-identity-stage0" --check)
+release=$(tail -n1 <<<"$checked")
+digest=$(sha256sum "$release/manifest.json" | cut -d' ' -f1)
+case "$2" in
+  install-java|install-bridge) input="$release/${2#install-}.tar.gz" ;;
+  *) input=/dev/null ;;
+esac
+exec ssh -T -o BatchMode=yes hihing-prod-deploy identity-stage0 "$2" "$digest" <"$input"

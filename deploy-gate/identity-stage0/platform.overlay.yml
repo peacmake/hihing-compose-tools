@@ -1,0 +1,23 @@
+# Registration template only. Preserve every existing network on all four Platform services.
+x-identity-stage0: &identity
+  env_file:
+    - /etc/hihing/identity-stage0/platform.env
+  environment:
+    MOBILE_OK_RELAY_APPLY: "1"
+    MOBILE_OK_NEW_ROUTE: market
+    MOBILE_OK_SITE_URL: https://market.hihing.co.kr
+    MOBILE_OK_BRIDGE_URL: http://hihing-user-identity-bridge:8080
+    MOBILE_OK_ROUTE_FILE: /run/hihing-identity/route
+  volumes:
+    - /etc/hihing/identity-stage0/routes:/run/hihing-identity:ro
+  networks:
+    identity-front: {}
+services:
+  hihing-platform-api-1: *identity
+  hihing-platform-api-2: *identity
+  hihing-platform-api-3: *identity
+  hihing-platform-api-4: *identity
+networks:
+  identity-front:
+    name: hihing-identity-front
+    external: true

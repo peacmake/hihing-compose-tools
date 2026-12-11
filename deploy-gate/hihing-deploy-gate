@@ -69,6 +69,14 @@ for a in "${args[@]:1}"; do
 done
 
 case "${verb}" in
+  identity-stage0)
+    if [[ "${CMD}" =~ ^identity-stage0\ (status|rollback)$ ||
+          "${CMD}" =~ ^identity-stage0\ (preflight|install-java|install-bridge|pilot)\ [a-f0-9]{64}$ ]]; then
+      log "${CMD}"
+      exec sudo -n /usr/local/sbin/hihing-identity-stage0 "${args[@]:1}"
+    fi
+    deny "identity-stage0 인자"
+    ;;
   ping)
     echo "ok $(hostname) hihing-deploy-gate"
     ;;

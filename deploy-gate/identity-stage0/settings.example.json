@@ -1,0 +1,13 @@
+{
+  "site": "https://market.hihing.co.kr",
+  "approved_egress_ipv4": "",
+  "egress_network_id": "",
+  "nginx_image": "",
+  "key_gid": 0,
+  "key_password": "",
+  "pilot_phone": "",
+  "bridge_secret": "",
+  "route_secret": "",
+  "crypto_secret": "",
+  "relay_secret": ""
+}
