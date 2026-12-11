@@ -51,7 +51,7 @@ print('PASS truncated, changed, extended archive and existing instance rejected 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     route = root / 'routes/route'
-    route.parent.mkdir()
+    route.parent.mkdir(mode=0o755)
     route.write_text('bridge\n')
     approval = root / 'pilot.once'
     approval.write_text(pin)
