@@ -60,3 +60,13 @@ HS 저장소의 `.git/hooks/pre-commit` 이 커밋을 막는다. 긴급 시에�
 - `~/hihing-compose-tools/bin/dcr hihing-user-identity`로 기존 두 대를 순차 교체한다. 시작과 종료 시 `python3 bin/identity-pool.py check`로 두 서버의 실제 응답을 확인한다. 이 명령은 이미 통합된 스테이징용이며 운영 전환 게이트에는 적용하지 않는다.
 - 새 인스턴스를 전용망에 올려 헬스를 확인한 뒤 기존 이름을 넘긴다. nginx가 Docker DNS를 다시 조회해 두 대상에 분산하는지 확인하고, 이전 인스턴스의 요청이 끝나면 제거한다. 교체 중 대상 확인이나 요청 종료 확인이 실패하면 기존 이름을 복구하고 다시 검증한다. 본인인증 POST는 자동 재시도하지 않는다.
 - 스테이징 Java는 시험 키를 쓰는 암호화 전용 모드다. 일반 앱의 실인증 중계 대상은 이 배포 명령으로 변경하지 않는다. 별도 Java 프록시가 필요하던 과거 0단계 패키지 검사는 이 환경의 인수 기준으로 사용하지 않는다.
+
+## 스테이징 공용 nginx 상태 검사와 자동 복구
+
+스테이징 공용 nginx는 한 대다. `worker_processes auto;`를 사용하며 설정 변경은 `nginx -t`가 성공한 경우에만 reload한다. 메인 nginx.conf는 파일 단위로 마운트하므로 호스트의 파일을 다른 inode로 바꾸면 실행 중인 nginx에 반영되지 않는다.
+
+`security/staging-nginx-health.inc`는 내부 upstream 설정에서 기존 HTTP 차단 서버를 대체한다. 이전 Docker 검사 주소는 같은 컨테이너의 앱 망 주소에서 자신에게 보낸 정확한 GET /health에만 상태 통계를 돌려준다. 다른 HTTP 호출은 421을 유지한다. 새 Compose 검사는 `curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:18082/health`를 사용한다. 상태는 nginx 자체를 검사하며 외부 서비스 상태는 기존 HTTPS 모니터에서 별도로 확인한다.
+
+- 프로세스가 종료되면 Docker의 `restart: always`가 복구한다. 의도적으로 멈춘 컨테이너는 감시 도구가 켜지 않는다.
+- 스테이징 hsmaster의 cron이 매분 `/usr/bin/python3 -B /home/hsmaster/bin/hs-nginx-watch.py`를 실행한다. 이 파일은 동기화한 `bin/hs-nginx-watch.py`에서 설치한다. 실행 60초 후부터 Docker 검사 5회 연속 실패와 루프백 재검사 2회 실패를 모두 확인하고, 설정·컨테이너 ID·시작 시각이 안전한 경우에만 재시작한다. 10분 내 재시도와 한 시간에 2회를 초과하는 재시작은 제한한다.
+- 상태는 `~/.local/state/hs-nginx-watch/last.json`, 장애 대응 이력은 같은 폴더의 `events.jsonl`에 남는다. 작업 중 자동 대응을 보류하려면 그 폴더에 `maintenance` 파일을 만들고 작업 후 해당 파일만 지운다. `config-invalid`이면 설정부터 복구한다.
