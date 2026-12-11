@@ -98,6 +98,14 @@ route_dir="$state/$svc"
 router="$svc-router"
 mkdir -p "$route_dir"
 chmod 755 "$route_dir"
+count_comparisons() {
+  # Nest can append an ANSI reset after the word. Match the event, not the last field.
+  awk '/compare [a-z-]+ match/ {ok++}
+       /compare [a-z-]+ unavailable/ {unavailable++}
+       /compare [a-z-]+ mismatch/ {mismatch++}
+       END {printf "retired replica comparisons: match=%d unavailable=%d mismatch=%d\n", ok, unavailable, mismatch}'
+}
+
 switch_route() {
   local next=$1 peer=$2 prior='' generation config worker children activated=0
   generation="${next:0:12}"
@@ -215,8 +223,7 @@ for index in 1 2; do
   if [[ -n $old ]]; then
     docker stop --time 25 "$old" >/dev/null
     if [[ $svc == hihing-user-identity && ${ROLLING_CHECK:-0} == 1 ]]; then
-      docker logs "$old" 2>&1 | awk '/compare .* (match|unavailable|mismatch)/ {count[$NF]++}
-        END {printf "retired replica comparisons: match=%d unavailable=%d mismatch=%d\n", count["match"], count["unavailable"], count["mismatch"]}'
+      docker logs --since "${IDENTITY_CHECK_SINCE:-0}" "$old" 2>&1 | count_comparisons
     fi
     docker rm "$old" >/dev/null
   fi

@@ -6,7 +6,7 @@ trap 'rm -rf "$work"' EXIT
 route_dir=$work
 router=isolated-test
 # Exercise the exact switch function without access to a daemon or any live endpoint.
-sed -n '/^switch_route() {/,/^for index in 1 2; do/{ /^for index in 1 2; do/!p; }' "$root/bin/dcr-identity" > "$work/switch"
+sed -n '/^count_comparisons() {/,/^for index in 1 2; do/{ /^for index in 1 2; do/!p; }' "$root/bin/dcr-identity" > "$work/switch"
 source "$work/switch"
 sleep() { :; }
 docker() {
@@ -30,3 +30,7 @@ header=stale
 if (switch_route 0123456789abcdef '') 2>/dev/null; then exit 1; fi
 if "$root/bin/dcr" hihing-user-identity extra 2>/dev/null; then exit 1; fi
 echo 'PASS wait for old workers, reject stale generation, disallow multi-target replacement'
+
+sample=$(printf 'compare results match\033[0m\ncompare auth-requests mismatch\033[0m\ncompare token-requests unavailable\n' | count_comparisons)
+[[ $sample == 'retired replica comparisons: match=1 unavailable=1 mismatch=1' ]]
+echo 'PASS ANSI-safe comparison counts'
