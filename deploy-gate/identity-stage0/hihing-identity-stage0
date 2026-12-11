@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Initial install and approved Bridge-only upgrades. No shell, downloads or user-supplied paths."""
+"""Approved identity pilot transitions. No shell, downloads or user-supplied paths."""
 import fcntl
 import grp
 import hashlib
@@ -92,8 +92,11 @@ def environment(role, cfg, relay=False):
 
 def networks(cfg, relay=False):
     workers = {s + '-' + i for s in ROLES.values() for i in ('1', '2')}
+    front = set(PLATFORMS) | {BRIDGE + '-router'}
+    if relay and (ROOT / 'direct.ready').exists():
+        front.add(JAVA + '-router')
     for name, allowed in [(BACK, workers | {JAVA + '-router', BRIDGE + '-router'}),
-                          (FRONT, set(PLATFORMS) | {BRIDGE + '-router'}),
+                          (FRONT, front),
                           (OUT, workers if relay else {BRIDGE + '-1', BRIDGE + '-2'})]:
         net = inspect('network', name)
         check(net['Driver'] == 'bridge' and net['Internal'] == (name != OUT)
@@ -199,6 +202,9 @@ def verify(role, cfg, meta, pin):
         nets = {BACK} if role == 'java' else ({FRONT, BACK} if router else {BACK, OUT})
         if relay and role == 'java' and not router:
             nets.add(OUT)
+        if relay and role == 'java' and router and (ROOT / 'direct.ready').exists():
+            nets.add(FRONT)
+            check(JAVA in obj['NetworkSettings']['Networks'][FRONT]['Aliases'], 'direct alias')
         check(set(obj['NetworkSettings']['Networks']) == nets, 'unexpected network ' + name)
         if router:
             net = BACK if role == 'java' else FRONT
@@ -383,7 +389,8 @@ def rotate(cfg, meta, pin, candidate, target, *, route='market'):
         docker('rm', ident)
 
 
-def platforms(cfg, meta):
+def platforms(cfg, meta, direct=None, *, rolling=False):
+    ready = 0
     for name in PLATFORMS:
         obj = healthy(name)
         env = dict(v.split('=', 1) for v in obj['Config']['Env'])
@@ -391,16 +398,92 @@ def platforms(cfg, meta):
                         MOBILE_OK_ROUTE_FILE='/run/hihing-identity/route', MOBILE_OK_BRIDGE_URL='http://' + BRIDGE + ':8080',
                         MOBILE_OK_BRIDGE_SECRET=cfg['bridge_secret'], MOBILE_OK_PILOT_PHONES=cfg['pilot_phone'])
         check(expected.items() <= env.items() and FRONT in obj['NetworkSettings']['Networks'], name + ' settings')
+        upgraded = direct and (not rolling or 'MOBILE_OK_INTERNAL_RELAY_URL' in env)
+        if upgraded:
+            check(env.get('MOBILE_OK_INTERNAL_RELAY_URL') == 'http://' + JAVA + ':8080'
+                  and env.get('MOBILE_OK_INTERNAL_RELAY_SECRET') == cfg['relay_secret'], name + ' Java settings')
         check(any(m['Source'] == str(ROUTE.parent) and m['Destination'] == '/run/hihing-identity'
                   and not m['RW'] for m in obj['Mounts']), 'route mount')
         processes = docker('top', name, '-eo', 'pid,args')
         dirs = re.findall(r'(?m)^\s*\d+\s+node (\.nest-releases/[0-9-]+)/main\.js\s*$', processes)
         check(len(dirs) == 1, 'Platform process')
         module = dirs[0] + '/core/modules/identity-verification/identity-verification.service.js'
-        check(docker('exec', name, 'sha256sum', module).split()[0] == meta['module_sha256'], 'Platform module drift')
+        expected_module = (direct if upgraded else meta)['module_sha256']
+        check(docker('exec', name, 'sha256sum', module).split()[0] == expected_module, 'Platform module drift')
         check(docker('exec', name, 'cat', expected['MOBILE_OK_ROUTE_FILE']) == ROUTE.read_text().strip(), 'route drift')
         result = docker('exec', name, 'curl', '-fsS', '--max-time', '3', expected['MOBILE_OK_BRIDGE_URL'] + '/health')
         check(json.loads(result)['service'] == BRIDGE, 'Platform bridge health')
+        if upgraded:
+            # The empty verify request is rejected locally, before any Mobile-OK call.
+            docker('exec', name, 'node', '-e', """
+              const env=process.env;
+              (async()=>{
+                for (const [secret,status] of [[env.MOBILE_OK_BRIDGE_SECRET,401],[env.MOBILE_OK_INTERNAL_RELAY_SECRET,400]]) {
+                  const response=await fetch(env.MOBILE_OK_INTERNAL_RELAY_URL+'/api/identity-verification/verify',{
+                    method:'POST',signal:AbortSignal.timeout(3500),redirect:'error',
+                    headers:{authorization:'Bearer '+secret,'content-type':'application/json'},body:'{}'});
+                  if (response.status!==status) process.exit(1);
+                }
+              })().catch(()=>process.exit(2))""")
+            ready += 1
+    if direct:
+        print('PASS Platform Java readiness', ready, 'of', len(PLATFORMS), flush=True)
+
+
+def direct_policy(meta, pin):
+    raw = trusted(ROOT / 'direct.json', 0o600)
+    candidate = json.loads(raw)
+    check(candidate.get('stage2_pin') == pin and candidate.get('direct') is True
+          and candidate.get('java_relay') is True and meta.get('java_relay') is True
+          and candidate['images'] == meta['images'] and candidate['source']['java'] == meta['source']['platform']
+          and candidate['source']['market'] == meta['source']['market'] and re.fullmatch(SHA, candidate['module_sha256'])
+          and re.fullmatch('[a-f0-9]{40}', candidate['source']['platform']), 'direct release binding')
+    return candidate, hashlib.sha256(raw).hexdigest()
+
+
+def prepare_three(cfg, digest):
+    check(not (ROOT / 'direct.ready').exists(), 'already prepared')
+    path = ROOT / 'platform.env'
+    before = trusted(path, 0o640).decode()
+    check(before == 'MOBILE_OK_BRIDGE_SECRET=' + cfg['bridge_secret'] + '\nMOBILE_OK_PILOT_PHONES='
+          + cfg['pilot_phone'] + '\n', 'platform.env drift')
+    router = ROLES['java'] + '-router'
+    docker('network', 'connect', '--alias', JAVA, FRONT, router)
+    try:
+        check(JAVA in healthy(router)['NetworkSettings']['Networks'][FRONT]['Aliases'], 'private Java alias')
+        publish(path, before + 'MOBILE_OK_INTERNAL_RELAY_URL=http://' + JAVA +
+                ':8080\nMOBILE_OK_INTERNAL_RELAY_SECRET=' + cfg['relay_secret'] + '\n', 'hsmaster')
+        publish(ROOT / 'direct.ready', digest + '\n')
+    except BaseException:
+        publish(path, before, 'hsmaster')
+        docker('network', 'disconnect', FRONT, router)
+        raise
+
+
+def stage_three(cfg, meta, direct, digest):
+    ticket = ROOT / 'stage3.once'
+    check(phase() == '2' and trusted(ROUTE).strip() == b'bridge'
+          and trusted(ROOT / 'direct.ready', 0o644).decode().strip() == digest
+          and trusted(ticket, 0o600).decode().strip() == digest, 'stage 3 approval')
+    for slot in ('1', '2'):
+        check_egress(ROLES['java'] + '-' + slot, cfg)
+    relay_probe()
+    platforms(cfg, meta, direct)
+    ticket.unlink()
+    try:
+        publish(ROUTE, 'java\n')
+        platforms(cfg, meta, direct)
+        check(phase() == '2' and trusted(ROUTE).strip() == b'java', 'stage 3 activation')
+    except BaseException:
+        publish(ROUTE, 'bridge\n')
+        raise
+
+
+def restore_two():
+    check(phase() == '2' and trusted(ROUTE).strip() == b'java', 'active stage 3 required')
+    publish(ROUTE, 'bridge\n')
+    (ROOT / 'stage3.once').unlink(missing_ok=True)
+    print('PASS restore-2 route=bridge stage=2 existing Java tokens remain on Java')
 
 
 def stage_one(cfg, meta, pin):
@@ -441,22 +524,28 @@ def stage_two(cfg, meta, pin):
 def restore_one():
     check(phase() == '2' and trusted(ROUTE).strip() == b'bridge', 'active stage 2 required')
     publish(phase_path(), '1\n')
+    (ROOT / 'stage3.once').unlink(missing_ok=True)
     (ROOT / 'stage2.once').unlink(missing_ok=True)
     print('PASS restore-1 stage=1 existing tokens retain their original stage')
 
 
 def run(args):
-    check(args in (['status'], ['rollback'], ['restore-0'], ['restore-1']) or (len(args) == 2
+    check(args in (['status'], ['rollback'], ['restore-0'], ['restore-1'], ['restore-2']) or (len(args) == 2
           and args[0] in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot',
-                          'prepare-1', 'stage-1', 'prepare-2', 'stage-2')
+                          'prepare-1', 'stage-1', 'prepare-2', 'stage-2', 'prepare-3', 'stage-3')
           and re.fullmatch(SHA, args[1])), 'invalid command')
     for folder in (ROOT, ROUTE.parent):
         st = folder.lstat()
         check(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022, 'unsafe directory')
+    if args == ['restore-2']:
+        restore_two()
+        return
     if args == ['restore-1']:
         restore_one()
         return
     if args == ['restore-0']:
+        check(trusted(ROUTE).strip() != b'java', 'restore-2 first')
+        (ROOT / 'stage3.once').unlink(missing_ok=True)
         publish(phase_path(), '0\n')
         (ROOT / 'stage2.once').unlink(missing_ok=True)
         (ROOT / 'stage1.once').unlink(missing_ok=True)
@@ -464,6 +553,7 @@ def run(args):
         return
     if args == ['rollback']:
         publish(ROUTE, 'market\n')
+        (ROOT / 'stage3.once').unlink(missing_ok=True)
         (ROOT / 'stage2.once').unlink(missing_ok=True)
         (ROOT / 'pilot.once').unlink(missing_ok=True)
         (ROOT / 'stage1.once').unlink(missing_ok=True)
@@ -476,7 +566,8 @@ def run(args):
     prepare = args[0] in ('prepare-1', 'prepare-2')
     second = args[0] in ('prepare-2', 'stage-2')
     upgrade = args[0] == 'upgrade-bridge' or prepare
-    check(args == ['status'] or upgrade or args[1] == pin, 'approved digest')
+    third = args[0] in ('prepare-3', 'stage-3')
+    check(args == ['status'] or upgrade or third or args[1] == pin, 'approved digest')
     meta = json.loads(manifest)
     check(meta['stage'] == 0 and meta['route'] == 'market'
           and all(re.fullmatch('sha256:' + SHA, meta['images'][role]) for role in ROLES), 'stage')
@@ -485,7 +576,20 @@ def run(args):
     check(trusted(ROOT / 'key.dat', 0o640) and (ROOT / 'key.dat').stat().st_gid == cfg['key_gid'], 'key group')
     route = trusted(ROUTE).decode().strip()
     relay = meta.get('java_relay') is True
-    if second:
+    direct = None
+    if third or (ROOT / 'direct.ready').exists():
+        candidate, digest = direct_policy(meta, pin)
+        if third:
+            check(route == 'bridge' and phase() == '2' and args[1] == digest
+                  and trusted(ROOT / 'stage3.once', 0o600).decode().strip() == digest, 'stage 3 pilot required')
+        if (ROOT / 'direct.ready').exists():
+            check(trusted(ROOT / 'direct.ready', 0o644).decode().strip() == digest, 'prepared release drift')
+            direct = candidate
+    if third:
+        check((direct is None) == (args[0] == 'prepare-3'), 'stage 3 preparation order')
+    elif args == ['status'] and route == 'java':
+        check(direct and phase() == '2', 'direct route drift')
+    elif second:
         check(route == 'bridge' and phase() == '1' and meta.get('bridge_phase_file') is True
               and relay == (args[0] == 'stage-2'), 'active stage 1 and matching relay required')
     elif prepare or args[0] == 'stage-1':
@@ -493,7 +597,7 @@ def run(args):
     else:
         check(route == 'market' or (args == ['status'] and route == 'bridge'), 'route must be market')
     if meta.get('bridge_phase_file') is True:
-        check(phase() == '0' or second or (args == ['status'] and route == 'bridge'
+        check(phase() == '0' or second or third or (args == ['status'] and route in ('bridge', 'java')
               and (phase() == '1' or relay)), 'unexpected active stage')
     market = legacy_market(cfg)
     networks(cfg, relay)
@@ -513,7 +617,7 @@ def run(args):
                     + '\nMOBILE_OK_PILOT_PHONES=' + cfg['pilot_phone'] + '\n', 'hsmaster')
         else:
             verify('bridge', cfg, meta, pin)
-            platforms(cfg, meta)
+            platforms(cfg, meta, direct, rolling=args == ['status'] and route == 'bridge')
             if upgrade:
                 if not prepare:
                     check(time.time() - ROUTE.stat().st_mtime >= 660, 'existing transaction drain')
@@ -548,8 +652,15 @@ def run(args):
         stage_one(cfg, meta, pin)
     if args[0] == 'stage-2':
         stage_two(cfg, meta, pin)
+    if args[0] == 'prepare-3':
+        prepare_three(cfg, digest)
+    if args[0] == 'stage-3':
+        stage_three(cfg, meta, direct, digest)
+    if third or direct:
+        print('PASS direct manifest', digest, 'Platform', candidate['source']['platform'])
     print('PASS', args[0], pin, 'route=' + ROUTE.read_text().strip(),
-          'stage=' + (phase() if meta.get('bridge_phase_file') is True else '0'))
+          'stage=' + ('3' if trusted(ROUTE).strip() == b'java' else
+                      phase() if meta.get('bridge_phase_file') is True else '0'))
 
 
 if __name__ == '__main__':

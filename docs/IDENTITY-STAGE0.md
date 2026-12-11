@@ -1,6 +1,14 @@
-# 본인인증 0단계 배포와 복구
+# 본인인증 단계별 배포와 복구
 
-이 문서는 최초 병렬 기동에만 적용한다. 기본 경로는 `market`이다. 기존 `market_backend`와 공개 nginx, DNS, 콜백은 그대로 둔다. 활성 인스턴스 교체 및 1단계 이상 전환은 지원하지 않는다.
+기본 경로는 `market`이다. 기존 `market_backend`와 공개 nginx, DNS, 콜백은 그대로 둔다. 0~3단계 대상은 등록된 번호 한 개다.
+
+## 2단계에서 3단계로 전환
+
+1. 기존 2단계에서 Java가 업체 요청 및 결과 처리를 담당하고 Bridge가 거래를 중계한다. 스테이징에서 변경된 Platform만 `dcr platform`으로 배포한다. `bin/prepare-identity-stage0 --package-3`으로 검증한 기존 Java 및 Bridge 이미지와 Platform 모듈을 고정하고 2→3→2를 격리망에서 시험한다. Java 소스가 달라졌으면 중단한다.
+2. 검증된 명세와 제한된 게이트 명령, 일회성 승인을 관리자가 등록한다. 스테이징에서 `bin/dp-identity-stage0 --apply prepare-3`으로 Java 내부 라우터만 전용 프런트망에 연결하고 기존 전용 환경 파일에 Java 연결 설정을 추가한다. 외부 포트는 열지 않는다. 배정은 계속 Bridge 2단계다.
+3. 스테이징에서 `~/bin/dp-platform`으로 네 대를 순차 교체한다. `bin/dp-identity-stage0 --apply status`에서 Java 접근 가능 수가 4대인지 확인한다. 실제 인증을 요청하지 않는 빈 검증 요청으로 Bridge 자격은 거부되고 Java 자격만 본문 검사까지 도달하는지 확인한다.
+4. 같은 스테이징에서 `bin/dp-identity-stage0 --apply stage-3`을 실행한다. 신규 발급 경로만 `java`로 바꾸고 Bridge의 단계 파일은 2로 유지한다. 지정 번호의 거래 생성, 문자 요청 접수, 최종 결과를 Platform의 고정된 이벤트명으로 확인한다. 일반 번호는 `market`을 유지한다.
+5. 전환 직후 검사 실패 시 자동으로 Bridge로 돌아간다. 전환 이후 문제가 발견되면 스테이징에서 `bin/dp-identity-stage0 --apply restore-2`를 실행한다. Java 발급 건은 복구 후에도 Java에서 끝내므로 Java 연결과 키를 유지한다. Bridge 발급 건도 원래 경로를 유지한다. 재전송을 자동으로 시도하지 않는다. 전체 신규 발급을 원래 마켓으로 되돌릴 때는 `rollback`을 사용한다.
 
 ## 운영 접속 없이 준비
 

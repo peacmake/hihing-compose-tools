@@ -49,10 +49,18 @@ def healthy(name, snapshot):
     return obj
 
 
-def snapshot():
+def snapshot(direct=False):
     rev = {'platform': revision(PLATFORM, 'master'), 'market': revision(HOME / 'market_backend', 'master'),
            'tools': revision(TOOLS, 'main')}
     live = {}
+    if direct:
+        # Platform and the Java SDK share a repository but are deployed independently.
+        java_rev = read('docker', 'inspect', '-f', '{{index .Config.Labels "kr.co.hihing.commit"}}', JAVA + '-1')
+        require(re.fullmatch('[a-f0-9]{40}', java_rev), 'Java build revision')
+        sp.run(['git', '-C', PLATFORM, 'merge-base', '--is-ancestor', java_rev, rev['platform']], check=True)
+        require(not read('git', '-C', PLATFORM, 'diff', '--name-only', java_rev, rev['platform'],
+                         '--', 'services/' + JAVA), 'Java sources changed, deploy Java first')
+        rev['java'] = java_rev
     healthy('market_backend', live)
     release = (PLATFORM / '.nest-release').read_text().strip()
     require(re.fullmatch(r'[0-9]+-[0-9]+', release), 'invalid Platform release')
@@ -73,7 +81,7 @@ def snapshot():
     images = {}
     net = JAVA + '-staging'
     require(read('docker', 'network', 'inspect', '-f', '{{.Internal}}', net) == 'true', 'network')
-    for service, role, source in [(JAVA, 'java', 'platform'), (BRIDGE, 'bridge', 'market')]:
+    for service, role, source in [(JAVA, 'java', 'java' if direct else 'platform'), (BRIDGE, 'bridge', 'market')]:
         ids = set()
         for slot in ('router', '1', '2'):
             name = service + '-' + slot
@@ -146,15 +154,40 @@ def main():
     os.umask(0o077)
     require(Path.home() == HOME and Path(__file__).resolve().parent.parent == TOOLS
             and (HOME / '.hihing-deploy-profile').read_text().strip() == 'hs', 'staging only')
-    require(sys.argv[1:] in ([], ['--package'], ['--check'], ['--package-2'], ['--check-2']), 'invalid action')
+    require(sys.argv[1:] in ([], ['--package'], ['--check'], ['--package-2'], ['--check-2'],
+                             ['--package-3'], ['--check-3']), 'invalid action')
     with (STATE / 'deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        meta, live = snapshot()
+        direct = sys.argv[1:] in (['--package-3'], ['--check-3'])
+        meta, live = snapshot(direct)
         print(json.dumps(meta, sort_keys=True), flush=True)
         if not sys.argv[1:]:
             return
         base = STATE / 'releases'
         name = '-'.join([meta['release']] + [x[:12] for x in meta['source'].values()])
+        if direct:
+            # Keep the already approved worker images and container labels. Only Platform rolls.
+            matches = []
+            for prior in base.glob('*-relay/manifest.json'):
+                old = json.loads(prior.read_bytes())
+                if (old.get('java_relay') is True and old['images'] == meta['images']
+                        and old['source']['platform'] == meta['source']['java']
+                        and old['source']['market'] == meta['source']['market']):
+                    matches.append(hashlib.sha256(prior.read_bytes()).hexdigest())
+            require(len(matches) == 1, 'unique stage 2 release')
+            target = base / (name + '-direct')
+            data = json.dumps(dict(meta, stage2_pin=matches[0], java_relay=True, direct=True), indent=2) + '\n'
+            if sys.argv[1] == '--package-3':
+                require(not target.exists(), 'already packaged, use --check-3')
+                sp.run([sys.executable, '-u', TOOLS / 'tests/identity-stage0-staging.py', '--phase3'],
+                       check=True, timeout=480)
+                require(snapshot(True) == (meta, live), 'source or staging drift')
+                target.mkdir(mode=0o700)
+                (target / 'manifest.json').write_text(data)
+            require((target / 'manifest.json').read_text() == data, 'direct candidate drift')
+            print(read('sha256sum', target / 'manifest.json'))
+            print(target)
+            return
         relay = sys.argv[1].endswith('-2')
         target = base / (name + ('-relay' if relay else ''))
         manifest = dict(meta, java_relay=True) if relay else meta

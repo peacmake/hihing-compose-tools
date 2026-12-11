@@ -75,15 +75,17 @@ with tempfile.TemporaryDirectory() as tmp:
     for command in ['status', 'rollback', 'restore-0', 'prepare-1 ' + pin, 'stage-1 ' + pin, 'stage-1', 'stage-2 ' + pin,
                     'prepare-2 ' + pin, 'restore-1', 'restore-1 ' + pin, 'stage-2', 'stage-2 ' + pin + ' extra',
                     'prepare-2', 'stage-3 ' + pin, 'prepare-2 ' + pin + ';id',
+                    'prepare-3 ' + pin, 'restore-2', 'stage-3', 'restore-2 ' + pin, 'prepare-3 ' + pin + ';id',
+                    'stage-3 ' + pin + ' extra', 'stage-4 ' + pin, 'prepare-3',
                     'restore-0 ' + pin, 'stage-1 ' + pin + ' extra', 'preflight ' + pin, 'install-java ' + pin, 'install-bridge ' + pin,
                     'upgrade-bridge ' + pin, 'upgrade-bridge', 'upgrade-java ' + pin, 'upgrade-bridge ' + pin + ' extra',
                     'pilot ' + pin, 'pilot', 'install-market ' + pin, 'install-java bad', 'status extra',
                     'install-java ' + pin + ';id', 'rollback\nid', 'pilot ' + pin + ' extra', 'restart platform']:
         result = sp.run(['bash', script], env=dict(env, SSH_ORIGINAL_COMMAND='identity-stage0 ' + command),
                         capture_output=True, text=True)
-        if command.split()[0] in ('status', 'rollback', 'restore-0', 'restore-1') and len(command.split()) == 1 or command in [
+        if command.split()[0] in ('status', 'rollback', 'restore-0', 'restore-1', 'restore-2') and len(command.split()) == 1 or command in [
                 verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot',
-                                             'prepare-1', 'stage-1', 'prepare-2', 'stage-2')]:
+                                             'prepare-1', 'stage-1', 'prepare-2', 'stage-2', 'prepare-3', 'stage-3')]:
             assert result.stdout.strip() == '-n /usr/local/sbin/hihing-identity-stage0 ' + command
         else:
             assert result.returncode == 126 and not result.stdout
@@ -182,6 +184,44 @@ with tempfile.TemporaryDirectory() as tmp:
                     reject(g['run'], ['stage-2', active])
                     reject(g['run'], ['restore-1'])
                     print('PASS stage 2 requires relay, matching egress and one-shot permission, atomic restore-1')
+                    stage.write_text('2\n')
+                    ticket = root / 'stage3.once'
+                    direct = dict(meta, direct=True, java_relay=True, stage2_pin=active, module_sha256=pin,
+                                  source=dict(java='1'*40, platform='2'*40, market='3'*40))
+                    prior = dict(meta, java_relay=True, bridge_phase_file=True, source=dict(platform='1'*40, market='3'*40))
+                    (root / 'approved.json').write_text(json.dumps(prior))
+                    direct['stage2_pin'] = hashlib.sha256((root / 'approved.json').read_bytes()).hexdigest()
+                    candidate = root / 'direct.json'
+                    candidate.write_text(json.dumps(direct))
+                    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+                    reject(g['run'], ['prepare-3', digest])
+                    ticket.write_text(digest)
+                    reject(g['run'], ['stage-3', digest])
+                    reject(g['run'], ['prepare-3', active])
+                    with patch.dict(g, prepare_three=Mock()):
+                        g['run'](['prepare-3', digest])
+                        g['prepare_three'].assert_called_once_with(sample, digest)
+                    assert route.read_text() == 'bridge\n' and ticket.exists()
+                    (root / 'direct.ready').write_text(digest)
+                    reject(g['run'], ['prepare-3', digest])
+                    candidate.write_text(json.dumps(dict(direct,stage2_pin=pin)))
+                    reject(g['run'], ['stage-3', digest])
+                    candidate.write_text(json.dumps(direct))
+                    g['platforms'].side_effect = [None, None, SystemExit('after stage 3')]
+                    reject(g['run'], ['stage-3', digest])
+                    assert route.read_text() == 'bridge\n' and not ticket.exists()
+                    g['platforms'].side_effect = None
+                    ticket.write_text(digest)
+                    g['run'](['stage-3', digest])
+                    assert route.read_text() == 'java\n' and not ticket.exists() and stage.read_text() == '2\n'
+                    g['run'](['status'])
+                    reject(g['run'], ['restore-0'])
+                    reject(g['run'], ['restore-1'])
+                    g['run'](['restore-2'])
+                    assert route.read_text() == 'bridge\n' and stage.read_text() == '2\n'
+                    reject(g['run'], ['stage-3', digest])
+                    reject(g['run'], ['restore-2'])
+                    print('PASS manifest-bound direct pilot, one-shot activation, failed switch and restore-2')
 print('PASS missing approval, stale Platform, one-shot pilot, rollback without Git, Docker or SDK')
 
 prior = dict(stage=0, route='market', release='old', module_sha256=pin, source=dict(platform='stable'),

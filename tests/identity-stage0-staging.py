@@ -30,7 +30,8 @@ launch = g['launch']
 services = g['ROLES']
 tests = Path(__file__).resolve().parent
 platform = home / 'hihing-platform-api'
-relay_test = sys.argv[1:] == ['--phase2']
+direct_test = sys.argv[1:] == ['--phase3']
+relay_test = direct_test or sys.argv[1:] == ['--phase2']
 check(relay_test or not sys.argv[1:], 'invalid fixture arguments')
 
 
@@ -99,14 +100,31 @@ def exercise_relay(meta, pin):
     (root / 'pilot-secret').write_text(cfg['bridge_secret'])
     (root / 'pilot-secret').chmod(0o600)
     (root / 'stage2.once').write_text(pin)
+    mounts = []
+    if direct_test:
+        g['stage_two'](cfg,meta,pin)
+        # Use the real preparation and switch with disposable, unprivileged fixture files.
+        (root / 'platform.env').write_text('MOBILE_OK_BRIDGE_SECRET=' + cfg['bridge_secret'] +
+                                         '\nMOBILE_OK_PILOT_PHONES=' + cfg['pilot_phone'] + '\n')
+        (root / 'stage3.once').write_text(pin)
+        publish = g['publish']
+        g['publish'] = lambda p, data, group=None: publish(p, data)
+        try:
+            g['prepare_three'](cfg,pin)
+        finally:
+            g['publish'] = publish
+        (root / 'platform.env').chmod(0o600)
+        mounts = ['-e','TEST_DIRECT=1','-v',str(root / 'platform.env')+':/run/platform.env:ro',
+                  '-v',str(route.parent)+':/run/routes:ro']
+        check(route.read_text() == 'bridge\n', 'prepare must not switch')
     runner = docker('run','-d','--pull=never','--label',label,'--network','name='+front,
                     '--network','name='+out+',alias=mobile-ok-fixture','--read-only','--tmpfs','/tmp:rw,nosuid,nodev,size=64m',
                     '--cap-drop=ALL','--security-opt=no-new-privileges','--user',str(os.getuid())+':'+str(os.getgid()),
-                    '-e','TEST_JAVA_RELAY=1','-v',str(fixture)+':/checks:ro','-v',str(root / 'pilot-secret')+':/run/pilot-secret:ro',
+                    *mounts,'-e','TEST_JAVA_RELAY=1','-v',str(fixture)+':/checks:ro','-v',str(root / 'pilot-secret')+':/run/pilot-secret:ro',
                     '-v',volume+':/synthetic:ro','-v',str(platform / '.nest-releases' / release)+':/platform/release:ro',
                     '-v',str(platform / 'node_modules')+':/platform/node_modules:ro','--entrypoint','sh',images['bridge'],
                     '-ec','mkdir /tmp/check; cp /synthetic/synthetic.* /tmp/check/; exec node /checks/rehearse.cjs /platform/release /app /tmp/check parallel')
-    for target in ('2','1'):
+    for target in (('3','2') if direct_test else ('2','1')):
         for _ in range(120):
             if 'READY stage ' + target in docker('logs',runner):
                 break
@@ -114,11 +132,17 @@ def exercise_relay(meta, pin):
             time.sleep(.25)
         else:
             raise SystemExit('STOP fixture timeout')
-        if target == '2':
+        if direct_test:
+            if target == '3':
+                g['stage_three'](cfg,meta,meta,pin)
+            else:
+                g['restore_two']()
+            check(route.read_text().strip() == ('java' if target == '3' else 'bridge'), 'pilot route')
+        elif target == '2':
             g['stage_two'](cfg,meta,pin)
         else:
             g['restore_one']()
-        check(g['phase']() == target, 'phase transition')
+        check(g['phase']() == ('2' if direct_test else target), 'phase transition')
         for i in ('1','2'):
             n = g['ROLES']['bridge'] + '-' + i
             g['verify_phase'](n,g['healthy'](n))
@@ -126,11 +150,16 @@ def exercise_relay(meta, pin):
     check(docker('wait',runner) == '0' and 'PASS existing and pending' in docker('logs',runner), 'transaction counts')
     logs = '\n'.join(docker('logs', g['ROLES']['bridge']+'-'+i, stderr=g['sp'].STDOUT) for i in ('1','2'))
     check(not re.search('01000000000|fixture-ci|fixture-di|합성데이터|19990101|unavailable|mismatch',logs), 'privacy or outage')
-    for item, count in [('stage1 token-requests ok',3), ('stage1 sms accepted',3), ('stage1 results ok',3),
+    first = 0 if direct_test else 3
+    for item, count in [('stage1 token-requests ok',first), ('stage1 sms accepted',first), ('stage1 results ok',first),
                         ('stage2 create ok',3), ('stage2 auth accepted',3), ('stage2 resend accepted',3),
                         ('stage2 verify rejected',3), ('stage2 verify ok',3)]:
         check(logs.count('Mobile-OK ' + item) == count, 'incorrect event count ' + item)
-    print('PASS 1 -> 2 -> 1, 3 stage 1 and 3 stage 2, one legacy, in-flight issued and SMS pending, no duplicates or fixture identifiers')
+    if direct_test:
+        check(not (root / 'stage3.once').exists(), 'stage 3 permission consumed')
+        print('PASS 2 -> 3 -> 2, three Bridge and three direct Java, one legacy, in-flight issued and SMS pending, wrong OTP, resend, invalid credential, no duplicates or fixture identifiers')
+    else:
+        print('PASS 1 -> 2 -> 1, 3 stage 1 and 3 stage 2, one legacy, in-flight issued and SMS pending, no duplicates or fixture identifiers')
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -168,7 +197,8 @@ with tempfile.TemporaryDirectory() as tmp:
                """fetch('http://hihing-user-identity-bridge:8080/health').then(r=>r.json())
                .then(j=>process.exit(j.service==='hihing-user-identity-bridge'?0:1)).catch(()=>process.exit(1))""")
         print('PASS isolated front -> Bridge and both Bridge workers -> Java', flush=True)
-        route = root / 'route'
+        route = root / 'routes/route'
+        route.parent.mkdir()
         route.write_text('bridge\n')
         phase = root / 'phase/stage'
         phase.parent.mkdir(mode=0o755)
