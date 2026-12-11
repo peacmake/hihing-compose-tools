@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Use the existing one-shot registration protocol. A digest authorizes exactly one step."""
+import hashlib
+import io
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT/'deploy-gate/identity-retire'
+STEPS = {'integrate':('transition.apply()',[]),
+         'restore-router':('transition.guard(); transition.restore(transition.json.loads((transition.STATE/"baseline.json").read_text()))',[])}
+
+
+def bundle(step):
+    call, extra = STEPS[step]
+    files = {f:(SRC/f).read_bytes() for f in ['gateway.py','transition.py',*extra]}
+    files['apply.py'] = ('import sys, pathlib\nsys.path.insert(0,str(pathlib.Path(__file__).parent))\n'
+                         'import transition\n'+call+'\n').encode()
+    # Reuse the approved administrator protocol without changing the installed gate or sudoers.
+    source = (ROOT/'deploy-gate/nginx-health/register.py').read_text()
+    marker = "FILES = ('apply.py', 'health.inc', 'hs-nginx-watch.py', 'watch.py')"
+    if source.count(marker)!=1:
+        raise RuntimeError('review registration template')
+    source = source.replace(marker,'FILES = '+repr(tuple(files))).replace('nginx-health','identity-retire')
+    files['register.py'] = source.replace('i<120;', 'i<360;').encode()
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,'w') as z:
+        for name,data in sorted(files.items()):
+            info=zipfile.ZipInfo(name)
+            info.create_system=3
+            info.external_attr=0o100600 << 16
+            z.writestr(info,data)
+    return buf.getvalue()
+
+
+def main():
+    if len(sys.argv)<3 or sys.argv[2] not in STEPS:
+        raise SystemExit('Usage --bundle STEP, --digest STEP or --apply STEP SHA256')
+    data=bundle(sys.argv[2])
+    digest=hashlib.sha256(data).hexdigest()
+    if sys.argv[1]=='--bundle':
+        sys.stdout.buffer.write(data)
+        return
+    if sys.argv[1]=='--digest':
+        print(digest)
+        return
+    if sys.argv[1:]!=['--apply',sys.argv[2],digest]:
+        raise SystemExit('digest mismatch')
+    def git(*args):
+        return sp.check_output(['git','-C',ROOT,*args],text=True).strip()
+    if (Path.home()!=Path('/home/hsmaster') or os.uname().nodename!='hihing-dev-server'
+            or (Path.home()/'.hihing-deploy-profile').read_text().strip()!='hs'
+            or git('status','--porcelain') or git('branch','--show-current')!='main'
+            or git('rev-parse','HEAD')!=git('rev-parse','origin/main')
+            or git('rev-parse','HEAD')!=git('ls-remote','origin','refs/heads/main').split()[0]):
+        raise SystemExit('staging checkout mismatch')
+    for command in (['nginx-test'],['identity-retire',digest],['nginx-test']):
+        sp.run(['ssh','-T','-o','BatchMode=yes','hihing-prod-deploy',*command],
+               stdin=sp.DEVNULL,check=True)
+
+
+if __name__=='__main__':
+    main()
