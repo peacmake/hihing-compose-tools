@@ -85,6 +85,11 @@ def snapshot():
                     and not obj['HostConfig']['PortBindings'], name + ' isolation')
             if slot != 'router':
                 require(labels.get('kr.co.hihing.commit') == rev[source], name + ' commit')
+                if role == 'bridge':
+                    require('MOBILE_OK_BRIDGE_PHASE_FILE=1' in obj['Config']['Env']
+                            and any(m['Source'] == str(STATE / 'phase') and m['Destination'] == '/run/identity-phase'
+                                    and not m['RW'] for m in obj['Mounts'])
+                            and (STATE / 'phase/stage').read_bytes() == b'0\n', 'Bridge phase baseline')
                 ids.add(obj['Image'])
         require(len(ids) == 1, service + ' replicas differ')
         image = json.loads(read('docker', 'image', 'inspect', ids.pop()))[0]
@@ -95,7 +100,7 @@ def snapshot():
                 and not any(v.startswith(('MOBILE_OK_', 'HIHING_IDENTITY_')) for v in image['Config']['Env']),
                 service + ' image metadata')
         images[role] = image['Id']
-    return {'stage': 0, 'route': 'market', 'source': rev, 'release': release,
+    return {'stage': 0, 'route': 'market', 'bridge_phase_file': True, 'source': rev, 'release': release,
             'module_sha256': digest, 'images': images}, live
 
 

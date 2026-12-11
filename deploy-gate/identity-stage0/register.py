@@ -136,11 +136,12 @@ def provision(files, market_id, router_id, digest):
         put(path, data, mode, gid)
         paths.append(path)
     try:
-        for folder in (ROOT.parent, ROOT, ROOT / 'routes'):
+        for folder in (ROOT.parent, ROOT, ROOT / 'routes', ROOT / 'phase'):
             if not folder.exists():
                 folder.mkdir()
                 dirs.append(folder)
                 folder.chmod(0o755)
+        create(ROOT / 'phase/stage', b'0\n', 0o644)
         sp.run(['/usr/sbin/groupadd', '--system', GROUP], check=True)
         group_added = True
         gid = grp.getgrnam(GROUP).gr_gid

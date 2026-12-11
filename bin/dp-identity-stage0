@@ -7,13 +7,14 @@ if [[ $# == 0 || ( $# == 1 && $1 == --plan ) ]]; then
   echo "OFFLINE: preflight -> install-java -> install-bridge -> dp-platform (separately) -> status"
   echo "Default market. Separate pilot approval required. Recovery: rollback."
   echo "Existing installation: market + drained -> upgrade-bridge -> status -> separately approved pilot."
+  echo "Active pilot: prepare-1 (same stage 0) -> status -> stage-1. Recovery: restore-0, then rollback if needed."
   exit 0
 fi
 [[ $# == 2 && $1 == --apply && $(id -un) == hsmaster && $HOME == /home/hsmaster ]] || exit 2
 [[ $(<"$HOME/.hihing-deploy-profile") == hs ]] || exit 2
 case "$2" in
-  rollback|status) exec ssh -T -o BatchMode=yes hihing-prod-deploy identity-stage0 "$2" </dev/null ;;
-  preflight|install-java|install-bridge|upgrade-bridge|pilot) ;;
+  rollback|restore-0|status) exec ssh -T -o BatchMode=yes hihing-prod-deploy identity-stage0 "$2" </dev/null ;;
+  preflight|install-java|install-bridge|upgrade-bridge|prepare-1|stage-1|pilot) ;;
   *) exit 2 ;;
 esac
 # A rollback must never require a working Git remote, build, image or healthy Java service.
@@ -22,7 +23,7 @@ release=$(tail -n1 <<<"$checked")
 digest=$(sha256sum "$release/manifest.json" | cut -d' ' -f1)
 case "$2" in
   install-java|install-bridge) input="$release/${2#install-}.tar.gz" ;;
-  upgrade-bridge) input="$release/bridge.tar.gz" ;;
+  upgrade-bridge|prepare-1) input="$release/bridge.tar.gz" ;;
   *) input=/dev/null ;;
 esac
 exec ssh -T -o BatchMode=yes hihing-prod-deploy identity-stage0 "$2" "$digest" <"$input"

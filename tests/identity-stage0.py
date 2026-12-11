@@ -72,14 +72,15 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write_text('#!/bin/sh\n' + body + '\n')
         f.chmod(0o755)
     env = dict(PATH=tmp + ':/usr/bin:/bin', SSH_CLIENT='127.0.0.1 0 22')
-    for command in ['status', 'rollback', 'preflight ' + pin, 'install-java ' + pin, 'install-bridge ' + pin,
+    for command in ['status', 'rollback', 'restore-0', 'prepare-1 ' + pin, 'stage-1 ' + pin, 'stage-1', 'stage-2 ' + pin,
+                    'restore-0 ' + pin, 'stage-1 ' + pin + ' extra', 'preflight ' + pin, 'install-java ' + pin, 'install-bridge ' + pin,
                     'upgrade-bridge ' + pin, 'upgrade-bridge', 'upgrade-java ' + pin, 'upgrade-bridge ' + pin + ' extra',
                     'pilot ' + pin, 'pilot', 'install-market ' + pin, 'install-java bad', 'status extra',
                     'install-java ' + pin + ';id', 'rollback\nid', 'pilot ' + pin + ' extra', 'restart platform']:
         result = sp.run(['bash', script], env=dict(env, SSH_ORIGINAL_COMMAND='identity-stage0 ' + command),
                         capture_output=True, text=True)
-        if command.split()[0] in ('status', 'rollback') and len(command.split()) == 1 or command in [
-                verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot')]:
+        if command.split()[0] in ('status', 'rollback', 'restore-0') and len(command.split()) == 1 or command in [
+                verb + ' ' + pin for verb in ('preflight', 'install-java', 'install-bridge', 'upgrade-bridge', 'pilot', 'prepare-1', 'stage-1')]:
             assert result.stdout.strip() == '-n /usr/local/sbin/hihing-identity-stage0 ' + command
         else:
             assert result.returncode == 126 and not result.stdout
@@ -91,7 +92,7 @@ with tempfile.TemporaryDirectory() as tmp:
         real_lstat = Path.lstat
         def owned(p):
             st = real_lstat(p)
-            if p in (root, route.parent):
+            if p in (root, route.parent, root / 'phase'):
                 return Mock(st_uid=0, st_mode=st.st_mode)
             return st
         with patch.object(Path, 'lstat', owned):
@@ -121,6 +122,34 @@ with tempfile.TemporaryDirectory() as tmp:
                 g['run'](['rollback'])
                 reject(g['run'], ['pilot', approved])
                 assert route.read_text() == 'market\n'
+                stage = root / 'phase/stage'
+                stage.parent.mkdir()
+                stage.write_text('0\n')
+                ticket = root / 'stage1.once'
+                (root / 'approved.json').write_text(json.dumps(dict(meta, bridge_phase_file=True)))
+                active = hashlib.sha256((root / 'approved.json').read_bytes()).hexdigest()
+                ticket.write_text(active)
+                reject(g['run'], ['stage-1', active])  # not a pilot yet
+                route.write_text('bridge\n')
+                reject(g['run'], ['stage-1', approved])
+                ticket.write_text(approved)
+                reject(g['run'], ['stage-1', active])
+                ticket.write_text(active)
+                g['platforms'].side_effect = [None, SystemExit('after switch')]
+                reject(g['run'], ['stage-1', active])
+                assert stage.read_text() == '0\n' and not ticket.exists()
+                g['platforms'].side_effect = None
+                ticket.write_text(active)
+                g['run'](['stage-1', active])
+                assert stage.read_text() == '1\n' and not ticket.exists()
+                reject(g['run'], ['stage-1', active])
+                g['run'](['restore-0'])
+                assert stage.read_text() == '0\n' and route.read_text() == 'bridge\n'
+                reject(g['run'], ['stage-1', active])
+                ticket.write_text(active)
+                g['run'](['rollback'])
+                assert not ticket.exists() and route.read_text() == 'market\n'
+                print('PASS stage 1 scoped approval, failed activation rollback and independent restore-0')
 print('PASS missing approval, stale Platform, one-shot pilot, rollback without Git, Docker or SDK')
 
 prior = dict(stage=0, route='market', release='old', module_sha256=pin, source=dict(platform='stable'),

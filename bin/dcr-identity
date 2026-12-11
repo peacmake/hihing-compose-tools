@@ -78,6 +78,17 @@ cleanup() {
   if [[ -n $candidate ]]; then docker rm -f "$candidate" >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
+phase_mount=()
+if [[ $svc == hihing-user-identity-bridge ]]; then
+  mkdir -p "$state/phase"
+  chmod 755 "$state/phase"
+  if [[ ! -e $state/phase/stage ]]; then
+    printf '0\n' > "$state/phase/stage"
+    chmod 644 "$state/phase/stage"
+  fi
+  cmp -s "$state/phase/stage" <(printf '0\n')
+  phase_mount=(-v "$state/phase:/run/identity-phase:ro")
+fi
 {
   echo MOBILE_OK_KEY_PASSWORD=synthetic-test-only
   echo MOBILE_OK_KEY_FILE=/synthetic/synthetic.dat
@@ -92,6 +103,7 @@ trap cleanup EXIT
     echo NODE_ENV=development
     echo DEV_SITE_URL=https://mobile-ok-fixture.invalid
     echo MOBILE_OK_MARKET_STAGE=0
+    echo MOBILE_OK_BRIDGE_PHASE_FILE=1
     echo MOBILE_OK_PILOT_PHONES=01000000000
     echo MOBILE_OK_INTERNAL_RELAY_URL=http://hihing-user-identity:8080
     echo "MOBILE_OK_BRIDGE_SECRET=$(<"$state/BRIDGE_SECRET")"
@@ -211,7 +223,7 @@ for index in 1 2; do
     --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m --cap-drop ALL --security-opt no-new-privileges \
     --memory 512m --cpus 1 --pids-limit 256 --stop-timeout 25 --restart unless-stopped \
     --health-cmd "$probe" --health-interval 5s --health-timeout 3s --health-retries 4 \
-    -v "$keys:/synthetic:ro" "$image")
+    "${phase_mount[@]}" -v "$keys:/synthetic:ro" "$image")
   for attempt in {1..35}; do
     [[ $(docker inspect -f '{{.State.Health.Status}}' "$candidate") == healthy ]] && break
     sleep 1
