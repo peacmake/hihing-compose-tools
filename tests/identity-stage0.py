@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert 'OFFLINE' in sp.check_output(['bash', repo / 'bin/dp-identity-stage0', *arg], env=env, text=True)
     print('PASS no-SSH plan and exact allowlist including injection rejection')
     with patch.dict(g, ROOT=root, ROUTE=route, docker=Mock(side_effect=AssertionError)):
-        # Model root ownership only for the test's two temporary directories.
+        # Model root ownership only for the test's temporary policy directories.
         real_lstat = Path.lstat
         def owned(p):
             st = real_lstat(p)
@@ -123,7 +123,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 reject(g['run'], ['pilot', approved])
                 assert route.read_text() == 'market\n'
                 stage = root / 'phase/stage'
-                stage.parent.mkdir()
+                stage.parent.mkdir(mode=0o755)
+                stage.parent.chmod(0o775)
+                reject(g['phase_path'])
+                stage.parent.chmod(0o755)
                 stage.write_text('0\n')
                 ticket = root / 'stage1.once'
                 (root / 'approved.json').write_text(json.dumps(dict(meta, bridge_phase_file=True)))
