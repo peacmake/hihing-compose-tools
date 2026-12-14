@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert candidate[r.BASE].count(b'profiles:')==3
     assert b'/_hs/' in candidate[r.SITE] and b'identity-verification/callback' in candidate[r.SITE]
     assert candidate[r.RULES].count(b'alert: IdentityJava')==2 and b'MarketApiMissing' not in candidate[r.RULES]
+    assert r.identity_alert_rules(candidate[r.RULES])==candidate[r.RULES]
     assert b'market_backend' not in candidate[r.SITE]+candidate[r.ADMIN]
     for path in r.FILES:
         f=base/path.name
@@ -71,6 +72,32 @@ with tempfile.TemporaryDirectory() as tmp:
             sp.run(['docker','run','--rm','--network','none','--cap-drop','ALL','--security-opt','no-new-privileges',
                     *user,'-v',str(f)+':/tmp/fixture:ro','--entrypoint',entry,info(service)['Image'],*args],check=True)
         check('hihing-monitor-prometheus-1','/bin/promtool',candidate[r.RULES],['check','rules','/tmp/fixture'])
+        rule_file=base/'identity-rules.yml'
+        rule_file.write_bytes(candidate[r.RULES])
+        one,two=r.WORKERS
+        cases=[
+            (1,[one,two],[]),
+            (1,[one+'-warm-b33e85c137',two+'-warm-2986154'],[]),
+            (1,[one+'-prior-32f0c65ff314',two],[(1,one)]),
+            (1,[one,two+'-warm-unrelated'],[(2,two)]),
+            (0,[],[]),
+        ]
+        tests=[]
+        for up,names,missing in cases:
+            series=[{'series':'up{job="cadvisor"}','values':f'{up}+0x4'}]
+            series.extend({'series':f'container_last_seen{{job="cadvisor",name="{name}"}}',
+                           'values':'1+0x4'} for name in names)
+            alerts=[]
+            for i,name in enumerate(r.WORKERS,1):
+                expected=[{'exp_labels':{'severity':'warning','name':name}}] if (i,name) in missing else []
+                alerts.append({'eval_time':'1m','alertname':f'IdentityJava{i}Missing','exp_alerts':expected})
+            tests.append({'interval':'15s','input_series':series,'alert_rule_test':alerts})
+        test_file=base/'identity-rules-test.yml'
+        test_file.write_text(json.dumps(dict(rule_files=['identity-rules.yml'],evaluation_interval='15s',tests=tests)))
+        base.chmod(0o755)
+        sp.run(['docker','run','--rm','--network','none','--cap-drop','ALL','--security-opt','no-new-privileges',
+                '-v',str(base)+':/fixture:ro','--entrypoint','/bin/promtool',info('hihing-monitor-prometheus-1')['Image'],
+                'test','rules','/fixture/identity-rules-test.yml'],check=True)
         ng=b'events {} http { upstream hihing-platform-api {server 127.0.0.1:3311;} upstream identity_java_prod {server 127.0.0.1:3312;}\n'
         check('hsmaster-nginx-1','nginx',ng+candidate[r.SITE]+candidate[r.ADMIN]+b'}\n',['-t','-c','/tmp/fixture'])
         print('PASS stage isolated nginx -t and promtool check rules')

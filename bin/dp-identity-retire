@@ -16,6 +16,7 @@ STATE = Path.home()/'.local/state/identity-relay'
 STEPS = {'integrate':('transition.apply()',[]),
          'release':('import release; release.apply()',['release.py','stage.inc']),
          'suspend':('import retire; retire.suspend()',['bridge.py','retire.py']),
+         'fix-monitoring':('import retire; retire.fix_monitoring()',['bridge.py','retire.py']),
          'restore':('import retire; retire.restore()',['bridge.py','retire.py']),
          'stop-bridge':('import bridge; bridge.stop()',['bridge.py']),
          'restore-bridge':('import bridge; bridge.restore()',['bridge.py']),

@@ -88,6 +88,20 @@ def dbcheck(stopped):
     require(rows==['horse-store,postgres','58','0','0','0','346663/104550/89139','0'],'DB clients or writes changed')
 
 
+def identity_alert_rules(original):
+    rules=original.decode()
+    for name in WORKERS:
+        # cAdvisor keeps the Docker name it saw before the warm worker was promoted.
+        previous='container_last_seen{name="'+name+'"}'
+        selector=(f'container_last_seen{{job="cadvisor",'
+                  f'name=~"{name}(-warm-([0-9]+|[0-9a-f]{{10}}))?"}}')
+        if rules.count(selector)==1 and previous not in rules:
+            continue
+        require(rules.count(previous)==1 and selector not in rules,'unexpected selector for '+name)
+        rules=rules.replace(previous,selector)
+    return rules.encode()
+
+
 def plans(original):
     raw=original[BASE]
     for service in ['market-redis-egress','market_backend','postgres']:
@@ -109,7 +123,8 @@ def plans(original):
     replacement=''.join(block.replace('MarketApiMissing','IdentityJava'+str(i)+'Missing')
                         .replace('hihing_market_backend_1',name).replace('마켓 API','본인인증 Java '+str(i))
                         for i,name in enumerate(WORKERS,1))
-    return {BASE:raw,SITE:site,ADMIN:admin,RULES:rules.replace(block,replacement).encode()}
+    identity_rules=identity_alert_rules(rules.replace(block,replacement).encode())
+    return {BASE:raw,SITE:site,ADMIN:admin,RULES:identity_rules}
 
 
 def crontab_change(before):
@@ -133,6 +148,21 @@ def rules(before,after):
     d('kill','--signal=HUP',PROM)
     time.sleep(2)
     require(info(PROM)['State']['Running'],'prometheus')
+
+
+def fix_monitoring():
+    guard()
+    before=(BACKUP/'rules.yml.next').read_bytes()
+    after=identity_alert_rules(before)
+    current=RULES.read_bytes()
+    if current!=after:
+        try:
+            rules(before,after)
+        except BaseException:
+            if RULES.read_bytes()==after:
+                rules(after,before)
+            raise
+    print('PASS identity alerts accept cAdvisor names recorded before worker promotion')
 
 
 def restore():
@@ -161,7 +191,10 @@ def restore():
         new=(BACKUP/(path.name+'.next')).read_bytes()
         if path.read_bytes()!=old:
             if path==RULES:
-                rules(new,old)
+                current=path.read_bytes()
+                if current!=new:
+                    require(current==identity_alert_rules(new),'monitor changed')
+                rules(current,old)
             else:
                 atomic(path,new,old)
     reload_nginx()
