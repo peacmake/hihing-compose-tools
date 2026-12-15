@@ -70,3 +70,12 @@ HS 저장소의 `.git/hooks/pre-commit` 이 커밋을 막는다. 긴급 시에�
 - 프로세스가 종료되면 Docker의 `restart: always`가 복구한다. 의도적으로 멈춘 컨테이너는 감시 도구가 켜지 않는다.
 - 스테이징 hsmaster의 cron이 매분 `/usr/bin/python3 -B /home/hsmaster/bin/hs-nginx-watch.py`를 실행한다. 이 파일은 동기화한 `bin/hs-nginx-watch.py`에서 설치한다. 실행 60초 후부터 Docker 검사 5회 연속 실패와 루프백 재검사 2회 실패를 모두 확인하고, 설정·컨테이너 ID·시작 시각이 안전한 경우에만 재시작한다. 10분 내 재시도와 한 시간에 2회를 초과하는 재시작은 제한한다.
 - 상태는 `~/.local/state/hs-nginx-watch/last.json`, 장애 대응 이력은 같은 폴더의 `events.jsonl`에 남는다. 작업 중 자동 대응을 보류하려면 그 폴더에 `maintenance` 파일을 만들고 작업 후 해당 파일만 지운다. `config-invalid`이면 설정부터 복구한다.
+
+## 히힝 개발 사이트 검색 제외
+
+스테이징 전용 nginx의 tv, on, www, platform HTTPS 서버 블록에만 `include /etc/nginx/server.conf/staging-search.inc;`를 둔다. `security/staging-search.inc`와 `security/staging-notice.html`을 스테이징의 `~/nginx/server.conf/`에 함께 설치한다. 변경 전 기존 설정을 백업하고 `nginx -t`가 성공한 뒤 reload한다. `add_header_inherit merge`를 지원하는 nginx가 필요하다. 로컬 검사는 `sh tests/staging-search.sh`로 수행한다.
+
+- 기존 검색 결과를 없애기 위해 크롤러가 페이지의 X-Robots-Tag를 읽을 수 있게 유지한다. 개발 사이트맵은 410으로 응답한다.
+- 검색에서 들어온 방문자를 공식 서비스 홈으로 보낸다. 테스트 경로와 쿼리를 전달하지 않는다.
+- 브라우저에서 개발 로그인·가입 화면을 처음 열면 공식 서비스 링크를 먼저 안내한다. 테스트하려면 개발자용 계속 버튼을 누른다. 세션 쿠키 `hs_notice_seen=yes`는 안내만 닫으며 인증 권한을 부여하지 않는다.
+- 운영 설정에는 이 파일들을 포함하지 않는다. 배포 후 검색 유입, 직접 접속, 콜백, 운영 도메인 응답을 각각 확인한다.

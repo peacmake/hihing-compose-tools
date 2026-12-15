@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>개발 서버 안내 | 히힝</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6fa;color:#182544;font:16px/1.65 system-ui,sans-serif;word-break:keep-all}
+main{width:min(100%,460px);margin:10vh auto;padding:28px}
+strong{color:#a03608;background:#ffebd5;padding:6px 12px;border-radius:8px;font-size:14px}
+h1{font-size:26px;line-height:1.4;margin:22px 0 12px}
+p{margin:0 0 28px;color:#43506a}
+a,button{display:block;width:100%;text-align:center;font:inherit;text-decoration:none;cursor:pointer}
+a{margin:12px 0;padding:14px;border-radius:12px;background:#203e92;color:#fff;font-weight:700}
+button{padding:16px 0;border:none;background:none;color:#52617b;font-size:14px;text-decoration:underline}
+</style>
+</head>
+<body>
+<main>
+<strong>히힝 개발 서버</strong>
+<h1>회원님은 공식 사이트에서<br>로그인해 주세요</h1>
+<p>여기는 개발자용 테스트 환경입니다. 실제 구독 정보가 표시되지 않으니 비밀번호를 입력하거나 다시 가입하지 마세요.</p>
+<a href="https://tv.hihing.co.kr/" rel="noreferrer">히힝TV로 이동</a>
+<a href="https://on.hihing.co.kr/" rel="noreferrer">히힝ON으로 이동</a>
+<button type="button">개발자용 테스트 환경에서 계속</button>
+</main>
+<script>
+document.querySelector('button').onclick = function () {
+  document.cookie = 'hs_notice_seen=yes; Path=/; Secure; SameSite=Lax';
+  location.reload();
+};
+</script>
+</body>
+</html>
