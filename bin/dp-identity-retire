@@ -15,6 +15,7 @@ SRC = ROOT/'deploy-gate/identity-retire'
 STATE = Path.home()/'.local/state/identity-relay'
 STEPS = {'integrate':('transition.apply()',[]),
          'release':('import release; release.apply()',['release.py','stage.inc']),
+         'purge-horse-store':('import purge_store; purge_store.apply()',['purge_store.py']),
          'suspend':('import retire; retire.suspend()',['bridge.py','retire.py']),
          'fix-monitoring':('import retire; retire.fix_monitoring()',['bridge.py','retire.py']),
          'restore':('import retire; retire.restore()',['bridge.py','retire.py']),
@@ -37,6 +38,12 @@ def bundle(step, manifest=None):
     if source.count(marker)!=1:
         raise RuntimeError('review registration template')
     source = source.replace(marker,'FILES = '+repr(tuple(files))).replace('nginx-health','identity-retire')
+    if step == 'purge-horse-store':
+        # Only this digest requires access to the stopped PostgreSQL data owned by UID 999.
+        marker = "['/usr/sbin/runuser', '-u', 'hsmaster', '--', '/usr/bin/env', '-i',"
+        if source.count(marker) != 1:
+            raise RuntimeError('review administrator template')
+        source = source.replace(marker, "['/usr/bin/env', '-i',")
     files['register.py'] = source.replace('i<120;', 'i<360;').encode()
     buf=io.BytesIO()
     with zipfile.ZipFile(buf,'w') as z:
